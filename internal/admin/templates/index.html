@@ -1,0 +1,531 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nursery</title>
+<style>
+  /* The page is deliberately dependency-free: no fonts, no CDN, no build step.
+     That keeps the binary self-contained and makes the strict Content-Security-
+     Policy in admin.go easy to satisfy. */
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --ink: #1c2530;
+    --muted: #64707d;
+    --line: #dde2e8;
+    --accent: #2f6fed;
+    --accent-ink: #ffffff;
+    --danger: #b3261e;
+    --ok: #1f7a3d;
+    --warn: #8a5a00;
+    --chip: #eef2f7;
+    --shadow: 0 1px 2px rgba(20, 30, 45, .07);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12161c;
+      --panel: #1a2028;
+      --ink: #e8edf3;
+      --muted: #98a4b2;
+      --line: #2b3440;
+      --accent: #6f9bff;
+      --accent-ink: #08101f;
+      --danger: #ff8a80;
+      --ok: #79d99a;
+      --warn: #f2c46d;
+      --chip: #222b35;
+      --shadow: 0 1px 2px rgba(0, 0, 0, .35);
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 28px 20px 60px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 1180px; margin: 0 auto; }
+  header { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin-bottom: 4px; }
+  h1 { font-size: 24px; margin: 0; letter-spacing: -.01em; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 18px;
+    margin-top: 18px;
+    box-shadow: var(--shadow);
+  }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+  .panel-head h2 { margin: 0; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .grow { flex: 1 1 160px; }
+  label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: .03em; }
+  input[type=text], input[type=number] {
+    width: 100%;
+    padding: 9px 10px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--ink);
+    font: inherit;
+  }
+  input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button {
+    font: inherit;
+    padding: 8px 13px;
+    border-radius: 7px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--ink);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  button:hover:not(:disabled) { border-color: var(--muted); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+  button.danger { color: var(--danger); }
+  button.small { padding: 5px 9px; font-size: 13px; }
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 12px;
+    align-items: end;
+  }
+  .form-actions { display: flex; gap: 8px; align-items: end; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 9px 10px; border-top: 1px solid var(--line); vertical-align: top; }
+  th { border-top: 0; font-size: 11px; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); white-space: nowrap; }
+  tbody tr:hover { background: color-mix(in srgb, var(--chip) 55%, transparent); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
+  .muted { color: var(--muted); }
+  .chips { display: flex; gap: 5px; flex-wrap: wrap; }
+  .chip {
+    background: var(--chip);
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .badge {
+    display: inline-block;
+    border-radius: 999px;
+    padding: 1px 9px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--chip);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .badge.running, .badge.healthy { color: var(--ok); }
+  .badge.starting { color: var(--warn); }
+  .badge.stopping, .badge.unhealthy, .badge.unknown { color: var(--danger); }
+  .badge.external { color: var(--accent); }
+  .empty { color: var(--muted); padding: 14px 2px; }
+  .alert {
+    margin-top: 14px;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-left: 3px solid var(--warn);
+    border-radius: 7px;
+    background: var(--panel);
+    font-size: 14px;
+  }
+  .alert.error { border-left-color: var(--danger); }
+  .alert.ok { border-left-color: var(--ok); }
+  .hidden { display: none !important; }
+  .right { text-align: right; }
+  .nowrap { white-space: nowrap; }
+  .actions { display: flex; gap: 6px; justify-content: flex-end; }
+  @media (max-width: 640px) {
+    th:nth-child(3), td:nth-child(3) { display: none; } /* image column */
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Nursery</h1>
+    <span class="sub" id="summary">loading…</span>
+    <span class="grow"></span>
+    <button id="refresh" type="button">Refresh</button>
+  </header>
+
+  <div id="messages"></div>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Add or edit route</h2>
+      <span class="sub" id="form-mode">New route</span>
+    </div>
+    <form id="route-form">
+      <input type="hidden" id="original-host" value="">
+      <div class="form-grid">
+        <div>
+          <label for="host">Public host</label>
+          <input type="text" id="host" placeholder="app.example.com" autocomplete="off" required>
+        </div>
+        <div>
+          <label for="container">Container</label>
+          <input type="text" id="container" list="container-names" placeholder="my-app" autocomplete="off">
+          <datalist id="container-names"></datalist>
+        </div>
+        <div>
+          <label for="target">Target override</label>
+          <input type="text" id="target" placeholder="optional IP or host" autocomplete="off">
+        </div>
+        <div>
+          <label for="port">Port</label>
+          <input type="number" id="port" min="1" max="65535" placeholder="3000" required>
+        </div>
+        <div>
+          <label for="idle">Idle timeout</label>
+          <input type="text" id="idle" placeholder="inherit (15m)" autocomplete="off">
+        </div>
+        <div class="form-actions">
+          <button class="primary" type="submit" id="save-route">Save route</button>
+          <button type="button" id="cancel-edit" class="hidden">Cancel</button>
+        </div>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <label class="row" style="margin:0;text-transform:none;letter-spacing:0;font-size:14px;color:var(--ink);font-weight:400">
+          <input type="checkbox" id="enabled" checked> Enabled
+        </label>
+        <span class="sub">Container is optional when you set a target; target-only routes are always on.</span>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Routes</h2>
+      <span class="sub" id="route-count"></span>
+    </div>
+    <div id="routes"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Containers</h2>
+      <div class="row">
+        <button type="button" id="seed">Create missing routes</button>
+      </div>
+    </div>
+    <div id="containers"></div>
+  </section>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var state = null;
+  var pollTimer = null;
+  var busy = false;
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  // Escaping is not optional: container names, images, and hosts are user data
+  // coming back from Docker and the YAML file. They are inserted with innerHTML
+  // for compactness, so every one of them goes through this first.
+  function esc(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, function (ch) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch];
+    });
+  }
+
+  function badge(text) {
+    return '<span class="badge ' + esc(text) + '">' + esc(text) + "</span>";
+  }
+
+  function when(iso) {
+    if (!iso) { return '<span class="muted">never</span>'; }
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) { return esc(iso); }
+    return '<span title="' + esc(iso) + '">' + esc(d.toLocaleString()) + "</span>";
+  }
+
+  function message(text, kind) {
+    var box = document.createElement("div");
+    box.className = "alert " + (kind || "");
+    box.textContent = text;
+    $("messages").appendChild(box);
+    // Keep the page from growing without bound during a long session.
+    while ($("messages").children.length > 4) {
+      $("messages").removeChild($("messages").firstChild);
+    }
+  }
+
+  function clearMessages() { $("messages").innerHTML = ""; }
+
+  // api sends a JSON request and turns a non-2xx reply into a thrown Error with
+  // the server's message, so callers can show it directly.
+  function api(method, path, body) {
+    var opts = { method: method, headers: {} };
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    return fetch(path, opts).then(function (res) {
+      var type = res.headers.get("Content-Type") || "";
+      var parsed = type.indexOf("application/json") === 0 ? res.json() : res.text();
+      return parsed.then(function (data) {
+        if (!res.ok) {
+          throw new Error(data && data.error ? data.error : "request failed (" + res.status + ")");
+        }
+        return data;
+      });
+    });
+  }
+
+  function renderSummary() {
+    if (!state) { return; }
+    var routes = state.routes || [];
+    var running = (state.containers || []).filter(function (c) { return c.running; }).length;
+    $("summary").textContent = routes.length + " route" + (routes.length === 1 ? "" : "s") +
+      " · " + running + " container" + (running === 1 ? "" : "s") + " running" +
+      " · idle default " + state.defaults.idle_timeout;
+    if (state.docker_error) {
+      $("summary").textContent += " · Docker unavailable";
+    }
+  }
+
+  function renderBanner() {
+    clearMessages();
+    if (state && state.docker_error) {
+      message("Docker is unavailable: " + state.docker_error, "error");
+    }
+    if (state && state.allow_external_targets) {
+      message("External targets are enabled. Routes may point outside nursery's Docker networks.", "");
+    }
+  }
+
+  function renderRoutes() {
+    var routes = (state && state.routes) || [];
+    $("route-count").textContent = routes.length + " total";
+    if (!routes.length) {
+      $("routes").innerHTML = '<div class="empty">No routes yet. Use the form above, or create starter routes from the containers below.</div>';
+      return;
+    }
+
+    var rows = routes.map(function (r) {
+      var backend = r.container
+        ? '<span class="mono">' + esc(r.container) + "</span>" + (r.target ? '<div class="sub mono">via ' + esc(r.target) + "</div>" : "")
+        : '<span class="mono">' + esc(r.target) + "</span>";
+      var status = r.state === "external" ? badge("external") : badge(r.state || "unknown");
+      if (r.last_error) {
+        status += '<div class="sub">' + esc(r.last_error) + "</div>";
+      }
+      var active = r.active ? '<span class="chip">' + r.active + " active</span>" : '<span class="muted">—</span>';
+      var enabled = r.enabled ? "" : ' <span class="chip">disabled</span>';
+      return "<tr>" +
+        '<td class="mono">' + esc(r.host) + enabled + "</td>" +
+        "<td>" + backend + "</td>" +
+        '<td class="mono">' + esc(r.port) + "</td>" +
+        "<td>" + status + "</td>" +
+        "<td>" + active + "</td>" +
+        '<td class="nowrap">' + esc(r.idle_timeout) + (r.idle_timeout_override ? "" : ' <span class="chip">default</span>') + "</td>" +
+        "<td>" + when(r.last_used) + "</td>" +
+        '<td class="right actions">' +
+          '<button type="button" class="small" data-edit="' + esc(r.host) + '">Edit</button>' +
+          '<button type="button" class="small danger" data-delete="' + esc(r.host) + '">Delete</button>' +
+        "</td>" +
+      "</tr>";
+    });
+    $("routes").innerHTML =
+      "<table><thead><tr><th>Host</th><th>Backend</th><th>Port</th><th>State</th><th>Active</th><th>Idle</th><th>Last used</th><th></th></tr></thead><tbody>" +
+      rows.join("") + "</tbody></table>";
+  }
+
+  function renderContainers() {
+    var containers = (state && state.containers) || [];
+    if (!containers.length) {
+      $("containers").innerHTML = '<div class="empty">No containers discovered. Is the Docker socket mounted?</div>';
+      $("container-names").innerHTML = "";
+      return;
+    }
+
+    $("container-names").innerHTML = containers.map(function (c) {
+      return '<option value="' + esc(c.name) + '">' + esc(c.image) + "</option>";
+    }).join("");
+
+    var rows = containers.map(function (c) {
+      var hosts = c.hosts && c.hosts.length
+        ? '<div class="chips">' + c.hosts.map(function (h) { return '<span class="chip mono">' + esc(h) + "</span>"; }).join("") + "</div>"
+        : '<span class="muted">none</span>';
+      var ports = c.ports && c.ports.length
+        ? c.ports.map(function (p) { return '<span class="chip mono">' + esc(p) + "</span>"; }).join(" ")
+        : '<span class="muted">—</span>';
+      var health = c.health && c.health !== "none" ? " " + badge(c.health) : "";
+      var canStop = c.running;
+      return "<tr>" +
+        '<td class="mono">' + esc(c.name) + "<div class=\"sub\">" + esc(c.image) + "</div></td>" +
+        "<td>" + badge(c.state) + health + "</td>" +
+        "<td>" + ports + "</td>" +
+        "<td>" + hosts + "</td>" +
+        '<td class="right actions nowrap">' +
+          '<button type="button" class="small" data-start="' + esc(c.name) + '"' + (c.running ? " disabled" : "") + ">Start</button>" +
+          '<button type="button" class="small danger" data-stop="' + esc(c.name) + '"' + (canStop ? "" : " disabled") + ">Stop</button>" +
+        "</td>" +
+      "</tr>";
+    });
+    $("containers").innerHTML =
+      "<table><thead><tr><th>Container</th><th>State</th><th>Ports</th><th>Hosts</th><th></th></tr></thead><tbody>" +
+      rows.join("") + "</tbody></table>";
+  }
+
+  function render() {
+    renderSummary();
+    renderRoutes();
+    renderContainers();
+  }
+
+  function load(quiet) {
+    return api("GET", "/api/state").then(function (data) {
+      state = data;
+      render();
+      if (!quiet) { renderBanner(); }
+    }).catch(function (err) {
+      if (!quiet) { message("Could not load state: " + err.message, "error"); }
+    });
+  }
+
+  function editRoute(host) {
+    var route = (state.routes || []).filter(function (r) { return r.host === host; })[0];
+    if (!route) { return; }
+    $("original-host").value = route.host;
+    $("host").value = route.host;
+    $("container").value = route.container || "";
+    $("target").value = route.target || "";
+    $("port").value = route.port || "";
+    $("idle").value = route.idle_timeout_override || "";
+    $("enabled").checked = !!route.enabled;
+    $("form-mode").textContent = "Editing " + route.host;
+    $("cancel-edit").classList.remove("hidden");
+    $("host").focus();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function resetForm() {
+    $("route-form").reset();
+    $("original-host").value = "";
+    $("enabled").checked = true;
+    $("form-mode").textContent = "New route";
+    $("cancel-edit").classList.add("hidden");
+  }
+
+  function withBusy(button, promise) {
+    if (button) { button.disabled = true; }
+    return promise.finally(function () { if (button) { button.disabled = false; } });
+  }
+
+  $("route-form").addEventListener("submit", function (event) {
+    event.preventDefault();
+    var button = $("save-route");
+    var payload = {
+      host: $("host").value.trim(),
+      container: $("container").value.trim(),
+      target: $("target").value.trim(),
+      port: parseInt($("port").value, 10) || 0,
+      idle_timeout: $("idle").value.trim(),
+      enabled: $("enabled").checked,
+      original_host: $("original-host").value.trim()
+    };
+    if (!payload.host) { message("Host is required.", "error"); return; }
+    if (!payload.container && !payload.target) { message("Enter a container or a target.", "error"); return; }
+
+    withBusy(button, api("POST", "/api/routes", payload)).then(function () {
+      message("Saved route " + payload.host + ".", "ok");
+      resetForm();
+      return load(true);
+    }).catch(function (err) {
+      message(err.message, "error");
+    });
+  });
+
+  $("cancel-edit").addEventListener("click", resetForm);
+  $("refresh").addEventListener("click", function () { load(false); });
+
+  $("seed").addEventListener("click", function () {
+    var button = $("seed");
+    withBusy(button, api("POST", "/api/seed", {})).then(function (result) {
+      var added = result.added || [];
+      var skipped = result.skipped || [];
+      if (added.length) {
+        message("Added " + added.length + " route" + (added.length === 1 ? "" : "s") + ": " + added.join(", "), "ok");
+      } else {
+        message("No new routes to add.", "");
+      }
+      skipped.forEach(function (s) { message(s.name + ": " + s.reason, ""); });
+      return load(true);
+    }).catch(function (err) {
+      message(err.message, "error");
+    });
+  });
+
+  // One delegated click handler for every table button. Rows are re-rendered on
+  // each poll, so per-button listeners would be reattached constantly.
+  document.addEventListener("click", function (event) {
+    var button = event.target.closest("button");
+    if (!button) { return; }
+
+    if (button.dataset.edit) {
+      editRoute(button.dataset.edit);
+      return;
+    }
+
+    if (button.dataset.delete) {
+      var host = button.dataset["delete"];
+      if (!window.confirm("Delete the route for " + host + "?")) { return; }
+      withBusy(button, api("DELETE", "/api/routes", { host: host })).then(function () {
+        message("Deleted route " + host + ".", "ok");
+        return load(true);
+      }).catch(function (err) {
+        message(err.message, "error");
+      });
+      return;
+    }
+
+    if (button.dataset.start) {
+      var name = button.dataset.start;
+      withBusy(button, api("POST", "/api/containers/start", { container: name })).then(function (result) {
+        message(name + " is " + result.state + ".", "ok");
+        return load(true);
+      }).catch(function (err) {
+        message("Could not start " + name + ": " + err.message, "error");
+        return load(true);
+      });
+      return;
+    }
+
+    if (button.dataset.stop) {
+      var stopName = button.dataset.stop;
+      withBusy(button, api("POST", "/api/containers/stop", { container: stopName, force: false })).then(function (result) {
+        message(stopName + " is " + result.state + ".", "ok");
+        return load(true);
+      }).catch(function (err) {
+        message("Could not stop " + stopName + ": " + err.message, "error");
+        return load(true);
+      });
+    }
+  });
+
+  // Poll so external changes (someone else starting a container, the idle
+  // reaper stopping one) show up without a manual refresh. A slow timer is
+  // enough and keeps Docker's API quiet.
+  function schedulePoll() {
+    if (pollTimer) { clearTimeout(pollTimer); }
+    pollTimer = setTimeout(function () {
+      load(true).finally(schedulePoll);
+    }, 5000);
+  }
+
+  load(false).finally(schedulePoll);
+})();
+</script>
+</body>
+</html>

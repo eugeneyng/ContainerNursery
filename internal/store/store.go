@@ -450,14 +450,14 @@ type SeedContainer struct {
 
 // SeedSkip explains why a discovered container did not become a route.
 type SeedSkip struct {
-	Name   string
-	Reason string
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
 }
 
 // SeedResult reports what happened to each discovered container.
 type SeedResult struct {
-	Added   []string
-	Skipped []SeedSkip
+	Added   []string   `json:"added"`
+	Skipped []SeedSkip `json:"skipped"`
 }
 
 // Seed creates a starter route for each container that does not already have
