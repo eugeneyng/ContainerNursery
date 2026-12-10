@@ -31,9 +31,10 @@ go.work.sum
 
 # Nursery build output and runtime data
 /nursery
-/nursery.yaml
-/nursery.yaml.bak
-/data/
+/config.yaml
+/config.yaml.bak
+/data/*
+!/data/.gitkeep
 
 # Editor/IDE
 # .idea/

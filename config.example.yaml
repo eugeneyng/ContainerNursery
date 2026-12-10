@@ -1,0 +1,36 @@
+# Example nursery route file.
+#
+# Copy this to data/config.yaml (Docker) or config.yaml (local), then edit the
+# route. If the file is absent, nursery seeds one route per container that
+# exposes exactly one TCP port.
+#
+# The admin UI rewrites the real file on every save, so comments below its
+# generated header are not preserved.
+
+version: 1
+
+defaults:
+  idle_timeout: 15m
+  start_timeout: 60s
+
+routes:
+  - host: app.example.com
+    container: app
+    port: 3000
+
+  # Optional: dial an explicit address instead of the container name.
+  # This is treated as an external target and requires
+  # NURSERY_ALLOW_EXTERNAL_TARGETS=true.
+  # - host: legacy.example.com
+  #   container: legacy
+  #   target: 192.168.1.20
+  #   port: 8080
+
+  # Optional: per-route timeout and disabled state. Omitted `enabled` means
+  # true. A disabled route stops serving traffic but is still reaped after its
+  # idle timeout.
+  # - host: tools.example.com
+  #   container: tools
+  #   port: 4000
+  #   idle_timeout: 1h
+  #   enabled: false

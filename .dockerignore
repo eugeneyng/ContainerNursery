@@ -13,5 +13,7 @@ nursery
 *.bak
 
 # Local route data, if someone runs nursery directly in this directory.
-nursery.yaml
+config.yaml
+config.yaml.bak
+config.example.yaml
 data/

@@ -188,15 +188,19 @@ type stateResponse struct {
 // handleState refreshes Docker state and returns the whole page model.
 func (a *Admin) handleState(w http.ResponseWriter, r *http.Request) {
 	// Pull external changes (containers started or stopped outside nursery)
-	// into the manager before rendering. A failure here is not fatal: the route
-	// table is still useful and the Docker error is shown in the page.
+	// into the manager before rendering. The same list is reused below, so
+	// this poll costs one Docker call rather than two. A failure here is not
+	// fatal: the route table is still useful and the error is shown in the page.
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
-	if err := a.manager.Sync(ctx); err != nil {
-		log.Printf("admin: sync: %v", err)
+	containers, listErr := a.docker.List(ctx)
+	if listErr != nil {
+		log.Printf("admin: list containers: %v", listErr)
+	} else {
+		a.manager.SyncFrom(containers)
 	}
 
-	resp := a.buildState(ctx)
+	resp := a.buildState(containers, listErr)
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -204,7 +208,7 @@ func (a *Admin) handleState(w http.ResponseWriter, r *http.Request) {
 // container list into one response. Docker being unavailable is represented as
 // an error string rather than a failed request so the operator can still edit
 // routes.
-func (a *Admin) buildState(ctx context.Context) stateResponse {
+func (a *Admin) buildState(containers []dockerclient.Container, listErr error) stateResponse {
 	snapshot := a.store.Snapshot()
 
 	resp := stateResponse{
@@ -250,9 +254,8 @@ func (a *Admin) buildState(ctx context.Context) stateResponse {
 		resp.Routes = append(resp.Routes, view)
 	}
 
-	containers, err := a.docker.List(ctx)
-	if err != nil {
-		resp.DockerError = err.Error()
+	if listErr != nil {
+		resp.DockerError = listErr.Error()
 		return resp
 	}
 	resp.Containers = make([]containerView, 0, len(containers))
@@ -426,13 +429,14 @@ func (a *Admin) handleStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(req.Container) == "" {
+	name := strings.TrimSpace(req.Container)
+	if name == "" {
 		writeError(w, http.StatusBadRequest, "container is required")
 		return
 	}
-	log.Printf("admin: start container=%q from %s", req.Container, r.RemoteAddr)
+	log.Printf("admin: start container=%q from %s", name, r.RemoteAddr)
 
-	target, err := a.targetFor(r.Context(), req.Container)
+	target, err := a.targetFor(r.Context(), name)
 	if err != nil {
 		writeError(w, errorStatus(err), err.Error())
 		return
@@ -462,20 +466,21 @@ func (a *Admin) handleStop(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(req.Container) == "" {
+	name := strings.TrimSpace(req.Container)
+	if name == "" {
 		writeError(w, http.StatusBadRequest, "container is required")
 		return
 	}
-	log.Printf("admin: stop container=%q force=%t from %s", req.Container, req.Force, r.RemoteAddr)
+	log.Printf("admin: stop container=%q force=%t from %s", name, req.Force, r.RemoteAddr)
 
-	if err := a.manager.Stop(r.Context(), req.Container, req.Force); err != nil {
+	if err := a.manager.Stop(r.Context(), name, req.Force); err != nil {
 		writeError(w, errorStatus(err), err.Error())
 		return
 	}
 
-	status := a.manager.Status(req.Container)
+	status := a.manager.Status(name)
 	writeJSON(w, http.StatusOK, actionResponse{
-		Container: req.Container,
+		Container: name,
 		State:     string(status.State),
 		Active:    status.Active,
 	})

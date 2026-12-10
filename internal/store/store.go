@@ -221,9 +221,6 @@ func (f *File) applyDefaults() {
 	}
 	for i := range f.Routes {
 		f.Routes[i].Host = NormalizeHost(f.Routes[i].Host)
-		if f.Routes[i].Enabled == nil {
-			f.Routes[i].Enabled = Bool(true)
-		}
 	}
 }
 
@@ -397,9 +394,6 @@ func (s *Store) Upsert(route Route) error {
 
 	next := s.file.clone()
 	route.Host = NormalizeHost(route.Host)
-	if route.Enabled == nil {
-		route.Enabled = Bool(true)
-	}
 	route.UpdatedAt = s.now().UTC().Truncate(time.Second)
 
 	replaced := false
@@ -535,7 +529,6 @@ func (s *Store) Seed(containers []SeedContainer) (SeedResult, error) {
 			Host:      host,
 			Container: name,
 			Port:      ports[0],
-			Enabled:   Bool(true),
 			UpdatedAt: s.now().UTC().Truncate(time.Second),
 		})
 		byContainer[name] = struct{}{}
@@ -603,13 +596,24 @@ const fileHeader = `# Nursery route configuration.
 # This file records which public host is served by which container. The admin
 # UI rewrites it on every save, so comments below this header are not kept.
 #
-# Fields:
+# Top-level fields:
+#   version:  schema version (currently 1)
+#   defaults: global timeouts inherited by routes
+#   routes:   one host-to-container mapping per entry
+#
+# default fields:
+#   idle_timeout:  how long a container may sit idle before nursery stops it
+#   start_timeout: how long a cold start may take (read at startup)
+#
+# route fields:
 #   host:         Host header clients send (the public domain)
 #   container:    Docker container name used for start/stop lifecycle
 #   target:       optional IP or hostname to dial instead of the container name
+#                 (requires NURSERY_ALLOW_EXTERNAL_TARGETS=true)
 #   port:         container port to connect to
 #   idle_timeout: optional override for defaults.idle_timeout
-#   enabled:      whether the route is active (defaults to true when omitted)
+#   enabled:      whether the route serves traffic (omitted means true; a
+#                 disabled route is still stopped after its idle timeout)
 #
 `
 

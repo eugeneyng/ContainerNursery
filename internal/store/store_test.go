@@ -15,7 +15,7 @@ import (
 // openTemp creates a store backed by a fresh temporary directory.
 func openTemp(t *testing.T) (*Store, string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "nursery.yaml")
+	path := filepath.Join(t.TempDir(), "config.yaml")
 	s, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open(%q) error = %v", path, err)
@@ -49,7 +49,7 @@ func TestOpenMissingFile(t *testing.T) {
 }
 
 func TestOpenEmptyFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "nursery.yaml")
+	path := filepath.Join(t.TempDir(), "config.yaml")
 	if err := os.WriteFile(path, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +301,7 @@ func TestSeedDoesNotOverwriteEditedRoute(t *testing.T) {
 }
 
 func TestEnabledDefaultsToTrueAndHonoursFalse(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "nursery.yaml")
+	path := filepath.Join(t.TempDir(), "config.yaml")
 	body := `version: 1
 defaults:
   idle_timeout: 15m
@@ -334,7 +334,7 @@ routes:
 }
 
 func TestOpenRejectsUnknownField(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "nursery.yaml")
+	path := filepath.Join(t.TempDir(), "config.yaml")
 	body := `version: 1
 defaults:
   idle_timeout: 15m
@@ -351,7 +351,7 @@ defaults:
 }
 
 func TestOpenRejectsDuplicateHosts(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "nursery.yaml")
+	path := filepath.Join(t.TempDir(), "config.yaml")
 	body := `version: 1
 defaults:
   idle_timeout: 15m
@@ -374,7 +374,7 @@ routes:
 }
 
 func TestOpenRejectsBadVersion(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "nursery.yaml")
+	path := filepath.Join(t.TempDir(), "config.yaml")
 	body := `version: 99
 defaults:
   idle_timeout: 15m
@@ -437,5 +437,21 @@ func TestRouteIdleTimeoutInheritance(t *testing.T) {
 	}
 	if got := Duration(time.Minute).Or(DefaultIdleTimeout); got != Duration(time.Minute) {
 		t.Errorf("set duration Or default = %s, want 1m", got)
+	}
+}
+
+// TestExampleConfigParses keeps the shipped template honest: a typo in a field
+// name or an invalid duration fails here rather than when someone copies it.
+func TestExampleConfigParses(t *testing.T) {
+	path := filepath.Join("..", "..", "config.example.yaml")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(%q) error = %v", path, err)
+	}
+	if !s.Exists() {
+		t.Fatal("the example config was not found; check the test path")
+	}
+	if got := len(s.Snapshot().Routes); got != 1 {
+		t.Errorf("route count = %d, want 1", got)
 	}
 }

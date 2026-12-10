@@ -175,7 +175,13 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	go runReaper(ctx, st, mgr)
+	// The reaper is joined on shutdown so a stop that is already in progress
+	// gets a chance to finish instead of being cut off by process exit.
+	reaperDone := make(chan struct{})
+	go func() {
+		defer close(reaperDone)
+		runReaper(ctx, st, mgr)
+	}()
 
 	// Buffered so a listener goroutine never blocks trying to report an error
 	// after run has already returned.
@@ -205,6 +211,16 @@ func run() error {
 	if err := adminServer.Shutdown(shutdownCtx); err != nil {
 		shutdownErrs = append(shutdownErrs, fmt.Errorf("shut down admin listener: %w", err))
 	}
+
+	// The listener shutdown may have consumed the whole grace period; in that
+	// case the reaper is told to stop and the process exits without waiting
+	// any longer.
+	select {
+	case <-reaperDone:
+	case <-shutdownCtx.Done():
+		log.Printf("nursery: reaper did not stop before the shutdown deadline")
+	}
+
 	shutdownErr := errors.Join(shutdownErrs...)
 
 	// A server failure is a real error even if shutdown then also complained.
@@ -261,7 +277,11 @@ func runReaper(ctx context.Context, st *store.Store, mgr *manager.Manager) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			reapOnce(ctx, st, mgr)
+			// The pass gets a context that is not canceled by shutdown, so a
+			// stop that has already started is allowed to finish. reapTimeout
+			// still bounds it, and the shutdown deadline caps how long the
+			// process waits for the reaper to exit.
+			reapOnce(context.WithoutCancel(ctx), st, mgr)
 		}
 	}
 }
@@ -296,12 +316,14 @@ func reapOnce(ctx context.Context, st *store.Store, mgr *manager.Manager) {
 // manager's idle reaper expects.
 //
 // Multiple hosts may point at the same container with different timeouts; the
-// manager keeps the longest one. Disabled routes and target-only (always-on)
-// routes are skipped because they have no lifecycle to manage.
+// manager keeps the longest one. Target-only (always-on) routes are skipped
+// because they have no lifecycle to manage. Disabled routes are included: they
+// stop serving traffic, but their container should still be stopped after it
+// has been idle instead of running forever.
 func idleTargets(file store.File) []manager.IdleTarget {
 	targets := make([]manager.IdleTarget, 0, len(file.Routes))
 	for _, route := range file.Routes {
-		if !route.IsEnabled() || route.Container == "" {
+		if route.Container == "" {
 			continue
 		}
 		idle := route.IdleTimeout.Or(file.Defaults.IdleTimeout)

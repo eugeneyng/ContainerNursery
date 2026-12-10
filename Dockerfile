@@ -25,9 +25,9 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 FROM alpine:3.22
 
 # ca-certificates is here for the day DOCKER_HOST points at a TLS endpoint;
-# it costs almost nothing. /data is the mount point for the route YAML and is
-# owned by the unprivileged user so the admin page can save to a named volume
-# without any chmod 777 cleverness.
+# it costs almost nothing. /data is the mount point for the route YAML. The
+# image owns it so a plain `docker run` without a mount still works; compose
+# bind-mounts ./data and runs as the host user for writable files.
 RUN apk add --no-cache ca-certificates \
  && addgroup -S nursery \
  && adduser -S -G nursery nursery \
@@ -35,6 +35,10 @@ RUN apk add --no-cache ca-certificates \
  && chown nursery:nursery /data
 
 COPY --from=build /out/nursery /usr/local/bin/nursery
+
+# The config path is relative, so the working directory decides where the
+# default config.yaml lives. In the image that is /data.
+WORKDIR /data
 
 # Run unprivileged. Docker socket access is granted at runtime by adding the
 # host's docker group id (see compose.yaml). Never chmod 666 the socket instead:

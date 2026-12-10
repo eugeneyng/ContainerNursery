@@ -25,7 +25,7 @@ import (
 const (
 	DefaultDataAddr   = "0.0.0.0:8080"
 	DefaultAdminAddr  = "0.0.0.0:8081"
-	DefaultConfigPath = "nursery.yaml"
+	DefaultConfigPath = "config.yaml"
 )
 
 // Environment variable names, kept as constants so tests and documentation
@@ -35,20 +35,18 @@ const (
 	EnvAdminAddr     = "NURSERY_ADMIN_ADDR"
 	EnvConfigPath    = "NURSERY_CONFIG"
 	EnvAllowExternal = "NURSERY_ALLOW_EXTERNAL_TARGETS"
-	EnvDockerHost    = "DOCKER_HOST"
 )
 
 // Config is the set of operational knobs that do not belong in the route file.
 //
 // DataAddr is where proxied traffic arrives (normally from the front proxy),
 // AdminAddr is the separate admin UI, and ConfigPath points at the YAML route
-// file. DockerHost is passed straight to the Docker client; an empty value
-// means "use the client's default", which is normally the local Unix socket.
+// file. The Docker endpoint is read directly by the Docker client from its
+// standard environment variables, so it does not appear here.
 type Config struct {
 	DataAddr             string
 	AdminAddr            string
 	ConfigPath           string
-	DockerHost           string
 	AllowExternalTargets bool
 }
 
@@ -61,7 +59,6 @@ func Load() (Config, error) {
 		DataAddr:   envOrDefault(EnvDataAddr, DefaultDataAddr),
 		AdminAddr:  envOrDefault(EnvAdminAddr, DefaultAdminAddr),
 		ConfigPath: envOrDefault(EnvConfigPath, DefaultConfigPath),
-		DockerHost: os.Getenv(EnvDockerHost),
 	}
 
 	// ParseBool is strict on purpose: a typo like "yes" or "1 " should fail

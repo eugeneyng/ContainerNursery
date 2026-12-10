@@ -32,7 +32,7 @@ type testEnv struct {
 func newTestEnv(t *testing.T, containers ...dockerclient.Container) *testEnv {
 	t.Helper()
 
-	path := filepath.Join(t.TempDir(), "nursery.yaml")
+	path := filepath.Join(t.TempDir(), "config.yaml")
 	st, err := store.Open(path)
 	if err != nil {
 		t.Fatalf("store.Open() error = %v", err)
@@ -600,7 +600,7 @@ func TestErrorStatus(t *testing.T) {
 }
 
 func TestNewRejectsMissingDependencies(t *testing.T) {
-	st, err := store.Open(filepath.Join(t.TempDir(), "nursery.yaml"))
+	st, err := store.Open(filepath.Join(t.TempDir(), "config.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}

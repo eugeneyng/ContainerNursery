@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"sort"
 	"strconv"
@@ -226,8 +227,11 @@ func (m *Manager) WakeAsync(target Target) {
 		}()
 		// There is deliberately no timeout here: Wake's own internal start
 		// timeout bounds the work, and the goroutine must not be canceled by
-		// whichever HTTP request happened to trigger it.
-		_ = m.Wake(context.Background(), target)
+		// whichever HTTP request happened to trigger it. The error is logged
+		// because the holding page has nowhere to show it.
+		if err := m.Wake(context.Background(), target); err != nil {
+			log.Printf("manager: background wake failed: %v", err)
+		}
 	}()
 }
 
@@ -618,18 +622,25 @@ func (m *Manager) StopIdle(ctx context.Context, targets []IdleTarget) ([]string,
 }
 
 // Sync reconciles the manager's cached state with Docker. It is meant to run at
-// startup and after Docker events: without it, containers started by a previous
-// nursery process would look Unknown and never be reaped.
-//
-// A container that Docker reports running is adopted with a fresh idle clock, so
-// a nursery restart gives everything a grace period instead of stopping
-// containers immediately.
+// startup and in the idle reaper: without it, containers started or stopped by
+// a previous nursery process (or by hand) would keep a stale state.
 func (m *Manager) Sync(ctx context.Context) error {
 	containers, err := m.client.List(ctx)
 	if err != nil {
 		return fmt.Errorf("sync containers: %w", err)
 	}
+	m.SyncFrom(containers)
+	return nil
+}
 
+// SyncFrom applies an already-fetched container list to the manager's state.
+//
+// Splitting the Docker call out lets a caller that also needs the list (the
+// admin page) fetch it once and use it for both reconciliation and rendering.
+// A container that Docker reports running is adopted with a fresh idle clock, so
+// a nursery restart gives everything a grace period instead of stopping
+// containers immediately.
+func (m *Manager) SyncFrom(containers []dockerclient.Container) {
 	found := make(map[string]dockerclient.Container, len(containers))
 	for _, c := range containers {
 		found[c.Name] = c
@@ -674,7 +685,6 @@ func (m *Manager) Sync(ctx context.Context) error {
 		}
 		b.mu.Unlock()
 	}
-	return nil
 }
 
 // MarkUnavailable records that a container stopped serving traffic even though

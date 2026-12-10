@@ -32,6 +32,7 @@ func TestIdleTargetsUsesEffectiveTimeouts(t *testing.T) {
 	want := []manager.IdleTarget{
 		{Container: "app", IdleTimeout: 15 * time.Minute},
 		{Container: "app", IdleTimeout: 30 * time.Minute},
+		{Container: "off", IdleTimeout: 15 * time.Minute},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("idleTargets() = %+v, want %+v", got, want)
@@ -50,7 +51,7 @@ func TestIdleTargetsSkipsMissingDefault(t *testing.T) {
 	}
 }
 
-func TestIdleTargetsIgnoresDisabledAndTargetOnlyRoutes(t *testing.T) {
+func TestIdleTargetsIncludesDisabledButSkipsTargetOnly(t *testing.T) {
 	file := store.File{
 		Version: store.Version,
 		Defaults: store.Defaults{
@@ -61,13 +62,15 @@ func TestIdleTargetsIgnoresDisabledAndTargetOnlyRoutes(t *testing.T) {
 			{Host: "external.example.com", Target: "10.0.0.5", Port: 80},
 		},
 	}
-	if got := idleTargets(file); len(got) != 0 {
-		t.Errorf("idleTargets() = %+v, want none", got)
+	got := idleTargets(file)
+	want := []manager.IdleTarget{{Container: "app", IdleTimeout: time.Minute}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("idleTargets() = %+v, want %+v", got, want)
 	}
 }
 
 func TestReapOnceStopsIdleManagedContainers(t *testing.T) {
-	st, err := store.Open(t.TempDir() + "/nursery.yaml")
+	st, err := store.Open(t.TempDir() + "/config.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,8 +117,45 @@ func TestReapOnceStopsIdleManagedContainers(t *testing.T) {
 	}
 }
 
+func TestReapOnceStopsContainersForDisabledRoutes(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/config.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Upsert(store.Route{
+		Host:      "app.example.com",
+		Container: "app",
+		Port:      3000,
+		Enabled:   store.Bool(false),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	client := fake.New(dockerclient.Container{Name: "app", State: "running", Running: true})
+	now := time.Now()
+	mgr, err := manager.New(client, manager.Options{
+		Now:          func() time.Time { return now },
+		MinUptime:    time.Second,
+		PollInterval: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	if err := mgr.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(2 * time.Duration(store.DefaultIdleTimeout))
+	reapOnce(ctx, st, mgr)
+
+	if got := client.StopCount("app"); got != 1 {
+		t.Errorf("Stop called %d times for a disabled route, want 1", got)
+	}
+}
+
 func TestSeedFromDockerCreatesOnlyUnambiguousRoutes(t *testing.T) {
-	st, err := store.Open(t.TempDir() + "/nursery.yaml")
+	st, err := store.Open(t.TempDir() + "/config.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +186,7 @@ func TestSeedFromDockerCreatesOnlyUnambiguousRoutes(t *testing.T) {
 }
 
 func TestSeedFromDockerReportsListFailure(t *testing.T) {
-	st, err := store.Open(t.TempDir() + "/nursery.yaml")
+	st, err := store.Open(t.TempDir() + "/config.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}

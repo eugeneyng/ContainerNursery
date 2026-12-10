@@ -14,7 +14,6 @@ func clearEnv(t *testing.T) {
 		EnvAdminAddr,
 		EnvConfigPath,
 		EnvAllowExternal,
-		EnvDockerHost,
 	} {
 		t.Setenv(name, "")
 	}
@@ -36,9 +35,6 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.ConfigPath != DefaultConfigPath {
 		t.Errorf("ConfigPath = %q, want %q", cfg.ConfigPath, DefaultConfigPath)
 	}
-	if cfg.DockerHost != "" {
-		t.Errorf("DockerHost = %q, want empty", cfg.DockerHost)
-	}
 	if cfg.AllowExternalTargets {
 		t.Error("AllowExternalTargets = true, want false")
 	}
@@ -50,7 +46,6 @@ func TestLoadOverrides(t *testing.T) {
 	t.Setenv(EnvAdminAddr, "127.0.0.1:9001")
 	t.Setenv(EnvConfigPath, "/data/routes.yaml")
 	t.Setenv(EnvAllowExternal, "true")
-	t.Setenv(EnvDockerHost, "unix:///run/docker.sock")
 
 	cfg, err := Load()
 	if err != nil {
@@ -67,9 +62,6 @@ func TestLoadOverrides(t *testing.T) {
 	}
 	if !cfg.AllowExternalTargets {
 		t.Error("AllowExternalTargets = false, want true")
-	}
-	if cfg.DockerHost != "unix:///run/docker.sock" {
-		t.Errorf("DockerHost = %q", cfg.DockerHost)
 	}
 }
 
@@ -118,7 +110,7 @@ func TestValidateAllowsEmptyHost(t *testing.T) {
 	cfg := Config{
 		DataAddr:   ":8080",
 		AdminAddr:  "127.0.0.1:8081",
-		ConfigPath: "nursery.yaml",
+		ConfigPath: "config.yaml",
 	}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("Validate() error = %v", err)

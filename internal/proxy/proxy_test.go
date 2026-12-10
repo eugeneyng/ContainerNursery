@@ -35,7 +35,7 @@ type testEnv struct {
 func newTestEnv(t *testing.T, opts Options, containers ...dockerclient.Container) *testEnv {
 	t.Helper()
 
-	st, err := store.Open(t.TempDir() + "/nursery.yaml")
+	st, err := store.Open(t.TempDir() + "/config.yaml")
 	if err != nil {
 		t.Fatalf("store.Open() error = %v", err)
 	}
@@ -544,7 +544,7 @@ func TestIsPageRequest(t *testing.T) {
 }
 
 func TestNewRejectsInvalidOptions(t *testing.T) {
-	st, err := store.Open(t.TempDir() + "/nursery.yaml")
+	st, err := store.Open(t.TempDir() + "/config.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,7 +564,7 @@ func TestNewRejectsInvalidOptions(t *testing.T) {
 }
 
 func TestNewAppliesDefaults(t *testing.T) {
-	st, err := store.Open(t.TempDir() + "/nursery.yaml")
+	st, err := store.Open(t.TempDir() + "/config.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
