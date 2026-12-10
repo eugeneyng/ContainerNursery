@@ -13,20 +13,21 @@ Containers are stopped after an idle timeout, and the next request wakes them.
 
 ## Status
 
-The YAML route store, startup configuration, Docker client, container manager,
-data proxy, and admin UI are implemented and tested. The manager coordinates
-single-flight wakes, waits for healthchecks (or a TCP probe) before declaring a
-container ready, reference-counts active requests, and stops idle containers.
+All planned components are implemented and wired into `cmd/nursery`: the YAML
+route store, Docker client, container manager, data proxy, admin UI, and idle
+reaper. The binary starts both listeners, seeds starter routes on a fresh
+install, adopts containers that were already running, and stops containers that
+have been idle beyond their route timeout.
+
+The manager coordinates single-flight wakes, waits for healthchecks (or a TCP
+probe) before declaring a container ready, and reference-counts active requests.
 The data listener wakes containers on demand, serves a holding page for page
 requests, waits briefly for mutations and WebSocket handshakes, and forwards
 HTTP and upgraded connections. The admin page lists routes and containers and
 can create, edit, and delete routes, seed starter routes, and start or stop
 containers by hand.
 
-The background idle reaper and the final `cmd/nursery` wiring are the next
-steps, so the binary currently still serves the original hello-world handler.
-
-The route file format below is the contract those components build on.
+The route file format below is the contract everything builds on.
 
 ## Quick start
 
@@ -35,7 +36,9 @@ docker compose up --build
 ```
 
 The data listener is on `:8080` (point the front proxy at it) and the admin
-listener is on `:8081`.
+listener is on `:8081`. Open `http://localhost:8081` for the admin page. On a
+first run nursery creates placeholder routes named after the containers it can
+see; edit each host to the real public domain before sending traffic.
 
 The container needs access to the Docker socket. On Linux, set `DOCKER_GID` to
 the host's docker group id if it is not `999`:
@@ -120,6 +123,21 @@ An explicit `target` is treated as an external address and is refused with 403
 unless `NURSERY_ALLOW_EXTERNAL_TARGETS=true`. Without the override, nursery
 dials the container name through Docker's embedded DNS, which keeps it from
 becoming a general-purpose proxy into the host or the LAN.
+
+## Lifecycle and reaping
+
+- **Startup:** nursery pings Docker, seeds routes if the file is missing,
+  adopts containers Docker reports as running, and only then starts the
+  listeners.
+- **Waking:** a start is shared by every concurrent request for that container.
+  Readiness prefers the image's healthcheck; containers without one fall back
+  to a TCP connection to `container:port`.
+- **Reaping:** once a minute nursery syncs with Docker and stops any managed
+  container whose effective idle timeout has passed. Active requests and a
+  30-second minimum uptime are always respected. If several hosts point at one
+  container with different timeouts, the longest timeout wins.
+- **Shutdown:** `SIGINT`/`SIGTERM` drains both listeners for up to 10 seconds.
+  Hijacked WebSocket connections are closed by process exit.
 
 ## Admin UI
 
