@@ -13,10 +13,14 @@ Containers are stopped after an idle timeout, and the next request wakes them.
 
 ## Status
 
-The YAML route store and startup configuration are implemented and tested. The
-Docker client, container manager, proxy, and admin UI are the next steps, so the
-binary currently still serves the original hello-world handler. The route file
-format below is the contract those components build on.
+The YAML route store, startup configuration, Docker client, and container
+manager are implemented and tested. The manager coordinates single-flight
+wakes, waits for healthchecks (or a TCP probe) before declaring a container
+ready, reference-counts active requests, and stops idle containers. The proxy
+and admin UI are the next steps, so the binary currently still serves the
+original hello-world handler.
+
+The route file format below is the contract those components build on.
 
 ## Quick start
 
