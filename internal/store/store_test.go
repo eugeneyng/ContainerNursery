@@ -2,7 +2,6 @@ package store
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,11 +32,11 @@ func fixedClock(s *Store) time.Time {
 func TestOpenMissingFile(t *testing.T) {
 	s, path := openTemp(t)
 
-	if s.Exists() {
-		t.Error("Exists() = true for a file that does not exist")
-	}
 	if s.Path() != path {
 		t.Errorf("Path() = %q, want %q", s.Path(), path)
+	}
+	if got := len(s.Snapshot().Routes); got != 0 {
+		t.Errorf("routes = %d, want none", got)
 	}
 	got := s.Defaults()
 	if got.IdleTimeout != DefaultIdleTimeout {
@@ -58,8 +57,8 @@ func TestOpenEmptyFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open() error = %v", err)
 	}
-	if s.Exists() {
-		t.Error("Exists() = true for an empty file; it should be treated as unseeded")
+	if got := len(s.Snapshot().Routes); got != 0 {
+		t.Errorf("routes = %d, want none for an empty file", got)
 	}
 }
 
@@ -123,9 +122,6 @@ func TestUpsertWritesAndReloads(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Upsert() error = %v", err)
-	}
-	if !s.Exists() {
-		t.Error("Exists() = false after a successful save")
 	}
 
 	got, ok := s.Route("app.example.com")
@@ -212,91 +208,6 @@ func TestDelete(t *testing.T) {
 	}
 	if len(reopened.Snapshot().Routes) != 0 {
 		t.Errorf("reloaded routes = %+v, want none", reopened.Snapshot().Routes)
-	}
-}
-
-func TestSeed(t *testing.T) {
-	s, path := openTemp(t)
-	fixedClock(s)
-
-	result, err := s.Seed([]SeedContainer{
-		// Listed out of order on purpose: seeding sorts for a stable file.
-		{Name: "zeta", Ports: []int{8080, 8080}},
-		{Name: "app", Ports: []int{3000}},
-		{Name: "db", Ports: []int{5432, 6379}},
-		{Name: "worker", Ports: nil},
-		{Name: "app", Ports: []int{3000}}, // duplicate discovery entry
-	})
-	if err != nil {
-		t.Fatalf("Seed() error = %v", err)
-	}
-
-	if fmt.Sprint(result.Added) != "[app zeta]" {
-		t.Errorf("Added = %v, want [app zeta]", result.Added)
-	}
-	if len(result.Skipped) != 3 {
-		t.Errorf("Skipped = %+v, want 3 entries", result.Skipped)
-	}
-
-	app, ok := s.Route("app")
-	if !ok {
-		t.Fatal("seeded route for app not found")
-	}
-	if app.Container != "app" || app.Port != 3000 || !app.IsEnabled() {
-		t.Errorf("seeded app route = %+v", app)
-	}
-
-	snapshot := s.Snapshot()
-	if got := []string{snapshot.Routes[0].Host, snapshot.Routes[1].Host}; fmt.Sprint(got) != "[app zeta]" {
-		t.Errorf("routes are not sorted by host: %v", got)
-	}
-
-	// Seeding again must not duplicate anything or change the file.
-	before, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	again, err := s.Seed([]SeedContainer{
-		{Name: "app", Ports: []int{3000}},
-		{Name: "zeta", Ports: []int{8080}},
-	})
-	if err != nil {
-		t.Fatalf("second Seed() error = %v", err)
-	}
-	if len(again.Added) != 0 {
-		t.Errorf("second Seed() added %v, want none", again.Added)
-	}
-	after, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(before) != string(after) {
-		t.Error("second Seed() rewrote the file even though nothing was added")
-	}
-}
-
-func TestSeedDoesNotOverwriteEditedRoute(t *testing.T) {
-	s, _ := openTemp(t)
-	fixedClock(s)
-
-	if err := s.Upsert(Route{Host: "app.example.com", Container: "app", Port: 9999}); err != nil {
-		t.Fatal(err)
-	}
-
-	result, err := s.Seed([]SeedContainer{{Name: "app", Ports: []int{3000}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(result.Added) != 0 {
-		t.Errorf("Added = %v, want none", result.Added)
-	}
-
-	app, ok := s.Route("app.example.com")
-	if !ok {
-		t.Fatal("edited route disappeared")
-	}
-	if app.Port != 9999 {
-		t.Errorf("port = %d, want the operator's 9999 to be preserved", app.Port)
 	}
 }
 
@@ -448,10 +359,110 @@ func TestExampleConfigParses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open(%q) error = %v", path, err)
 	}
-	if !s.Exists() {
-		t.Fatal("the example config was not found; check the test path")
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the example config was not found; check the test path: %v", err)
 	}
 	if got := len(s.Snapshot().Routes); got != 1 {
 		t.Errorf("route count = %d, want 1", got)
+	}
+}
+
+func TestRawReturnsDiskContents(t *testing.T) {
+	s, path := openTemp(t)
+	if err := s.Upsert(Route{Host: "app.example.com", Container: "app", Port: 3000}); err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Raw()
+	if err != nil {
+		t.Fatalf("Raw() error = %v", err)
+	}
+	if string(got) != string(want) {
+		t.Error("Raw() did not return the current file contents")
+	}
+}
+
+func TestRawMissingFileReturnsDefaultDocument(t *testing.T) {
+	s, _ := openTemp(t)
+	raw, err := s.Raw()
+	if err != nil {
+		t.Fatalf("Raw() error = %v", err)
+	}
+	if !strings.Contains(string(raw), "version: 1") {
+		t.Errorf("Raw() for a missing file does not look like a document:\n%s", raw)
+	}
+}
+
+func TestRawEmptyFileReturnsDefaultDocument(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := s.Raw()
+	if err != nil {
+		t.Fatalf("Raw() error = %v", err)
+	}
+	if !strings.Contains(string(raw), "version: 1") {
+		t.Errorf("Raw() for an empty file does not look like a document:\n%s", raw)
+	}
+}
+
+func TestReplacePreservesCommentsAndReloads(t *testing.T) {
+	s, path := openTemp(t)
+	body := `# keep this comment
+version: 1
+defaults:
+  idle_timeout: 10m
+  start_timeout: 30s
+routes:
+  - host: app.example.com
+    container: app
+    port: 3000
+`
+	if err := s.Replace([]byte(body)); err != nil {
+		t.Fatalf("Replace() error = %v", err)
+	}
+	if got, ok := s.Route("app.example.com"); !ok || got.Port != 3000 {
+		t.Fatalf("Route() = %+v, %t, want the replaced route", got, ok)
+	}
+	disk, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(disk) != body {
+		t.Errorf("Replace() rewrote the file instead of preserving the input:\n%s", disk)
+	}
+}
+
+func TestReplaceRejectsInvalidInputAndKeepsState(t *testing.T) {
+	s, path := openTemp(t)
+	if err := s.Upsert(Route{Host: "app.example.com", Container: "app", Port: 3000}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = s.Replace([]byte("version: 1\nroutes:\n  - host: bad.example.com\n    port: 3000\n"))
+	if err == nil {
+		t.Fatal("Replace() error = nil, want validation to reject a route without a backend")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Error("Replace() wrote an invalid document to disk")
+	}
+	if _, ok := s.Route("app.example.com"); !ok {
+		t.Error("Replace() dropped the previous in-memory route after a failed edit")
 	}
 }

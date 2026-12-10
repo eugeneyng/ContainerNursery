@@ -40,9 +40,10 @@ COPY --from=build /out/nursery /usr/local/bin/nursery
 # default config.yaml lives. In the image that is /data.
 WORKDIR /data
 
-# Run unprivileged. Docker socket access is granted at runtime by adding the
-# host's docker group id (see compose.yaml). Never chmod 666 the socket instead:
-# that would give every process on the host root-equivalent access.
+# Run unprivileged. Docker access is expected to go through a socket proxy (see
+# compose.yaml), so this image never needs the socket mounted or a host group
+# id. Never chmod 666 the socket instead: that would give every process on the
+# host root-equivalent access.
 USER nursery
 
 # 8080 is the proxied data path; 8081 is the admin UI. Whether either is

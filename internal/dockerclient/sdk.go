@@ -45,8 +45,8 @@ func (s *SDK) Ping(ctx context.Context) error {
 	return nil
 }
 
-// List returns all containers, sorted by name so both the admin page and the
-// seeding report are stable from run to run.
+// List returns all containers, sorted by name so the admin page is stable from
+// run to run.
 func (s *SDK) List(ctx context.Context) ([]Container, error) {
 	result, err := s.cli.ContainerList(ctx, client.ContainerListOptions{All: true})
 	if err != nil {

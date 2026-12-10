@@ -15,17 +15,16 @@ Containers are stopped after an idle timeout, and the next request wakes them.
 
 All planned components are implemented and wired into `cmd/nursery`: the YAML
 route store, Docker client, container manager, data proxy, admin UI, and idle
-reaper. The binary starts both listeners, seeds starter routes on a fresh
-install, adopts containers that were already running, and stops containers that
-have been idle beyond their route timeout.
+reaper. The binary starts both listeners, adopts containers that were already
+running, and stops containers that have been idle beyond their route timeout.
 
 The manager coordinates single-flight wakes, waits for healthchecks (or a TCP
 probe) before declaring a container ready, and reference-counts active requests.
 The data listener wakes containers on demand, serves a holding page for page
 requests, waits briefly for mutations and WebSocket handshakes, and forwards
 HTTP and upgraded connections. The admin page lists routes and containers and
-can create, edit, and delete routes, seed starter routes, and start or stop
-containers by hand.
+can create, edit, and delete routes, prefill a route from a discovered
+container, edit the YAML file directly, and start or stop containers by hand.
 
 The route file format below is the contract everything builds on.
 
@@ -36,9 +35,9 @@ docker compose up --build
 ```
 
 The data listener is on `:8080` (point the front proxy at it) and the admin
-listener is on `:8081`. Open `http://localhost:8081` for the admin page. On a
-first run nursery creates placeholder routes named after the containers it can
-see; edit each host to the real public domain before sending traffic.
+listener is on `127.0.0.1:8081` in the bundled compose file. Open
+`http://localhost:8081` for the admin page. A fresh install starts with an empty
+route table; add routes by hand (or edit `data/config.yaml`).
 
 Route data lives in `./data` on the host, bind-mounted at `/data` in the
 container. The container runs as `${PUID:-1000}:${PGID:-1000}`, so files it
@@ -48,15 +47,22 @@ writes are owned by your user. If your uid or gid is not 1000, override them:
 PUID="$(id -u)" PGID="$(id -g)" docker compose up --build
 ```
 
-The container needs access to the Docker socket. Set `DOCKER_GID` to the host's
-docker group id if it is not `999`:
+Docker access goes through a read-only socket proxy rather than a mounted
+socket, so there is no `DOCKER_GID` to configure. The bundled
+`docker-socket-proxy` service is the default. If you already run one, delete
+that service and point nursery at it:
 
 ```sh
-DOCKER_GID="$(stat -c '%g' /var/run/docker.sock)" docker compose up --build
+NURSERY_DOCKER_HOST=tcp://your-proxy:2375 docker compose up --build
 ```
 
-To start from a hand-written route file instead of automatic seeding, copy
-`config.example.yaml` to `data/config.yaml` before the first start:
+The proxy must be on the same Docker network as nursery. It needs the
+`CONTAINERS` section plus `POST`, `ALLOW_START`, and `ALLOW_STOP`: `POST` opens
+the non-GET method gate and the two `ALLOW_*` flags limit it to start and stop.
+Without `POST`, start/stop returns 403 even though the other flags are set.
+
+To start from a hand-written route file, copy `config.example.yaml` to
+`data/config.yaml` before the first start:
 
 ```sh
 cp config.example.yaml data/config.yaml
@@ -105,10 +111,10 @@ routes:
 restart. `defaults.idle_timeout` and per-route `idle_timeout` are re-read on
 every reaper pass and take effect immediately.
 
-When the file does not exist, nursery can seed one route per discovered
-container, using the literal container name as the host and the container's
-single exposed port. The host is a placeholder until edited to the real public
-domain: `app` will not match a request for `app.example.com`.
+Nursery never guesses routes. A fresh install starts empty; add each route in
+the admin page (or write the file yourself). The admin page's per-container
+**Add route** button prefills the container and its single exposed port, but you
+still supply the public host.
 
 A route with `container` set is lifecycle-managed. A route with only `target`
 is an always-on upstream that nursery will proxy to but never start or stop.
@@ -146,9 +152,8 @@ becoming a general-purpose proxy into the host or the LAN.
 
 ## Lifecycle and reaping
 
-- **Startup:** nursery pings Docker, seeds routes if the file is missing,
-  adopts containers Docker reports as running, and only then starts the
-  listeners.
+- **Startup:** nursery pings Docker, adopts containers Docker reports as
+  running, and only then starts the listeners.
 - **Waking:** a start is shared by every concurrent request for that container.
   Readiness prefers the image's healthcheck; containers without one fall back
   to a TCP connection to `container:port`.
@@ -172,15 +177,24 @@ The admin listener serves one embedded page with:
 
 - the route table, including live state and active request counts;
 - add, edit, move, and delete route forms (writes go straight to the YAML file);
-- a "create missing routes" button that seeds containers with exactly one
-  exposed port;
+- an **Add route** button on every discovered container that prefills the form
+  with the container name and its single exposed port;
+- a raw YAML editor that reads and writes the configuration file directly,
+  preserving comments;
 - manual start and stop buttons for discovered containers.
 
 The page polls `/api/state` every five seconds. The JSON API behind it is small:
-`GET /api/state`, `POST /api/routes`, `DELETE /api/routes`, `POST /api/seed`,
-and `POST /api/containers/start` / `POST /api/containers/stop`. Mutating routes
-require a JSON content type and a same-origin `Origin`/`Sec-Fetch-Site` header;
-that blocks drive-by browser requests, but it is **not** authentication.
+`GET /api/state`, `POST /api/routes`, `DELETE /api/routes`, `GET /api/config`,
+`PUT /api/config`, and `POST /api/containers/start` / `POST /api/containers/stop`.
+Mutating requests require a JSON content type and a same-origin
+`Origin`/`Sec-Fetch-Site` header; that blocks drive-by browser requests, but it
+is **not** authentication.
+
+`PUT /api/config` validates the whole document before writing it, but an
+invalid edit leaves both the file and the running route table untouched. A raw
+save preserves comments and ordering; a later route-form save re-marshals the
+file and drops comments. Because the editor reads from disk, it shows hand edits
+that the running process has not reloaded yet.
 
 ## Environment
 
@@ -189,7 +203,7 @@ that blocks drive-by browser requests, but it is **not** authentication.
 | `NURSERY_ADDR` | `0.0.0.0:8080` | Proxied data listener |
 | `NURSERY_ADMIN_ADDR` | `0.0.0.0:8081` | Admin UI listener |
 | `NURSERY_CONFIG` | `config.yaml` | Route YAML path (`/data/config.yaml` in the image) |
-| `DOCKER_HOST` | client default | Docker endpoint, read directly by the Docker SDK (usually the local socket) |
+| `DOCKER_HOST` | client default | Docker endpoint, read directly by the Docker SDK (the compose file points it at the socket proxy) |
 | `NURSERY_ALLOW_EXTERNAL_TARGETS` | `false` | Permit explicit `target` overrides outside Docker DNS |
 
 ## Security
@@ -197,11 +211,14 @@ that blocks drive-by browser requests, but it is **not** authentication.
 Two things are intentionally blunt right now:
 
 - **The Docker socket is root-equivalent.** Anyone who can use it can control
-  the host. A socket proxy that only exposes the container endpoints is the
-  recommended hardening step.
-- **The admin UI has no authentication** and binds to `0.0.0.0` by default.
-  Publishing port 8081 makes it reachable by anyone who can reach the host.
-  Do not expose it through the front proxy until authentication exists.
+  the host. The bundled compose file mounts it read-only into a socket proxy
+  that only exposes the container list/inspect/start/stop endpoints; nursery
+  itself never sees the socket.
+- **The admin UI has no authentication** and the binary binds it to `0.0.0.0`
+  by default. The bundled compose file publishes it on `127.0.0.1` only,
+  because the raw YAML editor and container controls are equivalent to host
+  access. Do not expose port 8081 through the front proxy until authentication
+  exists.
 
 ## Development
 

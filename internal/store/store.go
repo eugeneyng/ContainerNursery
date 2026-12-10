@@ -295,18 +295,17 @@ type Store struct {
 	// UpdatedAt and get deterministic files. Production uses time.Now.
 	now func() time.Time
 
-	mu     sync.RWMutex
-	file   File
-	exists bool
+	mu   sync.RWMutex
+	file File
 }
 
 // Open loads the route file at path.
 //
 // A missing or empty file is not an error: it produces an in-memory document
-// with defaults and Exists reports false, which tells the caller to seed routes
-// from the containers Docker already knows about. A malformed file *is* an
-// error; nursery refuses to start rather than silently discarding the user's
-// routing table.
+// with defaults and no routes. The file is created on the first save, so a
+// fresh install stays file-less until the operator adds a route. A malformed
+// file *is* an error; nursery refuses to start rather than silently discarding
+// the user's routing table.
 func Open(path string) (*Store, error) {
 	if path == "" {
 		return nil, errors.New("config path is empty")
@@ -322,6 +321,17 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 
+	f, err := parseFile(data)
+	if err != nil {
+		return nil, fmt.Errorf("load %s: %w", path, err)
+	}
+	s.file = f
+	return s, nil
+}
+
+// parseFile decodes and validates one YAML document. An empty document is
+// treated like a missing file, so the first save writes a complete document.
+func parseFile(data []byte) (File, error) {
 	var f File
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	// KnownFields turns a typo such as "idle_timout" into an error instead of
@@ -330,33 +340,20 @@ func Open(path string) (*Store, error) {
 	dec.KnownFields(true)
 	if err := dec.Decode(&f); err != nil {
 		if errors.Is(err, io.EOF) {
-			// The file exists but is empty. Treat it like a missing file so
-			// the first save (or seed) writes a complete document.
-			return s, nil
+			return newFile(), nil
 		}
-		return nil, fmt.Errorf("parse %s: %w", path, err)
+		return File{}, err
 	}
 
 	f.applyDefaults()
 	if err := f.Validate(); err != nil {
-		return nil, fmt.Errorf("validate %s: %w", path, err)
+		return File{}, err
 	}
-
-	s.file = f
-	s.exists = true
-	return s, nil
+	return f, nil
 }
 
 // Path returns the file location, for logs and the admin page.
 func (s *Store) Path() string { return s.path }
-
-// Exists reports whether a valid route file was loaded. An empty document that
-// has never been saved returns false, which is the signal to seed from Docker.
-func (s *Store) Exists() bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.exists
-}
 
 // Snapshot returns a deep copy of the current document.
 func (s *Store) Snapshot() File {
@@ -435,135 +432,47 @@ func (s *Store) Delete(host string) error {
 	return s.saveLocked(next)
 }
 
-// SeedContainer is the minimal view of a Docker container that seeding needs.
-// Keeping this package free of the Docker SDK makes seeding easy to unit test.
-type SeedContainer struct {
-	Name  string
-	Ports []int
+// Raw returns the bytes currently stored on disk. A missing file yields a
+// rendered default document so the admin editor opens with something valid
+// instead of an empty box.
+func (s *Store) Raw() ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	data, err := os.ReadFile(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return marshal(newFile())
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", s.path, err)
+	}
+	if len(data) == 0 {
+		// An empty file is valid (it means "defaults, no routes"), but showing
+		// an empty editor is less useful than showing the document it parses to.
+		return marshal(newFile())
+	}
+	return data, nil
 }
 
-// SeedSkip explains why a discovered container did not become a route.
-type SeedSkip struct {
-	Name   string `json:"name"`
-	Reason string `json:"reason"`
-}
-
-// SeedResult reports what happened to each discovered container.
-type SeedResult struct {
-	Added   []string   `json:"added"`
-	Skipped []SeedSkip `json:"skipped"`
-}
-
-// Seed creates a starter route for each container that does not already have
-// one. The host is seeded with the literal container name; the operator then
-// edits it to the real public domain in the admin page. That is intentional:
-// nursery cannot know the domain, and guessing a suffix would hide a bad guess.
+// Replace validates raw YAML and, if it is valid, writes it verbatim and swaps
+// the in-memory document. Writing the caller's bytes rather than re-marshaling
+// preserves comments and formatting from a hand edit.
 //
-// Only containers with exactly one distinct exposed port are seeded. With zero
-// or several ports there is no safe default, so the container is reported as
-// skipped and can be added by hand with an explicit port.
-//
-// Seed is idempotent: running it twice, or on every startup, never duplicates a
-// container that already has a route and never overwrites an edited one.
-func (s *Store) Seed(containers []SeedContainer) (SeedResult, error) {
+// The on-disk write and the in-memory swap happen only after validation, so an
+// invalid edit leaves both the file and the running route table untouched.
+func (s *Store) Replace(raw []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	next := s.file.clone()
-	byContainer := make(map[string]struct{}, len(next.Routes))
-	byHost := make(map[string]struct{}, len(next.Routes))
-	for _, route := range next.Routes {
-		byHost[NormalizeHost(route.Host)] = struct{}{}
-		if route.Container != "" {
-			byContainer[route.Container] = struct{}{}
-		}
+	next, err := parseFile(raw)
+	if err != nil {
+		return err
 	}
-
-	// Sort before iterating so the resulting file and the admin page's report
-	// are stable from run to run. Docker's list order is not guaranteed.
-	sorted := append([]SeedContainer(nil), containers...)
-	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
-
-	var result SeedResult
-	for _, candidate := range sorted {
-		name := strings.TrimSpace(candidate.Name)
-		if name == "" {
-			continue
-		}
-		if _, exists := byContainer[name]; exists {
-			result.Skipped = append(result.Skipped, SeedSkip{
-				Name:   name,
-				Reason: "already has a route",
-			})
-			continue
-		}
-
-		ports := uniquePorts(candidate.Ports)
-		switch len(ports) {
-		case 0:
-			result.Skipped = append(result.Skipped, SeedSkip{
-				Name:   name,
-				Reason: "no exposed TCP port",
-			})
-			continue
-		case 1:
-			// The common, safe case: exactly one port to choose.
-		default:
-			result.Skipped = append(result.Skipped, SeedSkip{
-				Name:   name,
-				Reason: fmt.Sprintf("%d exposed ports; choose one by hand", len(ports)),
-			})
-			continue
-		}
-
-		host := NormalizeHost(name)
-		if _, exists := byHost[host]; exists {
-			result.Skipped = append(result.Skipped, SeedSkip{
-				Name:   name,
-				Reason: "a route for this host already exists",
-			})
-			continue
-		}
-
-		next.Routes = append(next.Routes, Route{
-			Host:      host,
-			Container: name,
-			Port:      ports[0],
-			UpdatedAt: s.now().UTC().Truncate(time.Second),
-		})
-		byContainer[name] = struct{}{}
-		byHost[host] = struct{}{}
-		result.Added = append(result.Added, name)
+	if err := writeBytes(s.path, raw); err != nil {
+		return err
 	}
-
-	// Do not touch the file (or create it) when there is nothing to add.
-	if len(result.Added) == 0 {
-		return result, nil
-	}
-	if err := s.saveLocked(next); err != nil {
-		return SeedResult{}, err
-	}
-	return result, nil
-}
-
-// uniquePorts removes duplicates and impossible values, and sorts what is left.
-// Docker reports one entry per protocol, so a container publishing 80/tcp and
-// 80/udp shows up twice even though there is only one port to dial.
-func uniquePorts(ports []int) []int {
-	seen := make(map[int]struct{}, len(ports))
-	out := make([]int, 0, len(ports))
-	for _, port := range ports {
-		if port < 1 || port > 65535 {
-			continue
-		}
-		if _, exists := seen[port]; exists {
-			continue
-		}
-		seen[port] = struct{}{}
-		out = append(out, port)
-	}
-	sort.Ints(out)
-	return out
+	s.file = next
+	return nil
 }
 
 // saveLocked validates, writes, and only then swaps the in-memory document.
@@ -581,7 +490,6 @@ func (s *Store) saveLocked(next File) error {
 		return err
 	}
 	s.file = next
-	s.exists = true
 	return nil
 }
 
@@ -594,7 +502,8 @@ func (s *Store) saveLocked(next File) error {
 const fileHeader = `# Nursery route configuration.
 #
 # This file records which public host is served by which container. The admin
-# UI rewrites it on every save, so comments below this header are not kept.
+# route form rewrites it on save (dropping comments below this header); the raw
+# editor writes the file as-is and preserves them.
 #
 # Top-level fields:
 #   version:  schema version (currently 1)
@@ -623,7 +532,13 @@ func writeFile(path string, f File) error {
 	if err != nil {
 		return fmt.Errorf("marshal %s: %w", path, err)
 	}
+	return writeBytes(path, data)
+}
 
+// writeBytes replaces path atomically with data. The previous file is copied
+// to path+".bak" first, and the new contents are written to a temporary file
+// that is synced and then renamed, so a crash cannot leave a half-written file.
+func writeBytes(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create config directory %s: %w", dir, err)

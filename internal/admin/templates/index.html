@@ -74,7 +74,19 @@
     color: var(--ink);
     font: inherit;
   }
-  input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  textarea {
+    width: 100%;
+    min-height: 320px;
+    padding: 10px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--bg);
+    color: var(--ink);
+    font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    resize: vertical;
+    tab-size: 2;
+  }
+  input:focus-visible, textarea:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
   button {
     font: inherit;
     padding: 8px 13px;
@@ -212,11 +224,29 @@
   <section class="panel">
     <div class="panel-head">
       <h2>Containers</h2>
-      <div class="row">
-        <button type="button" id="seed">Create missing routes</button>
-      </div>
+      <span class="sub">Use <strong>Add route</strong> to prefill the form above.</span>
     </div>
     <div id="containers"></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>Configuration file</h2>
+      <span class="sub mono" id="config-path"></span>
+    </div>
+    <p class="sub" style="margin-top:0">
+      Edit the route YAML directly. Saving writes these exact bytes, so comments
+      and ordering are preserved. The route form above re-marshals the file on
+      save and drops comments. Changes to <span class="mono">defaults.start_timeout</span>
+      need a restart; idle timeouts apply immediately. A raw save also replaces
+      the running route table, so check the error message before retrying.
+    </p>
+    <textarea id="config-yaml" spellcheck="false" aria-label="Route configuration YAML"></textarea>
+    <div class="row" style="margin-top:10px">
+      <button type="button" id="config-load">Reload from disk</button>
+      <button type="button" class="primary" id="config-save">Save file</button>
+      <span class="sub" id="config-status"></span>
+    </div>
   </section>
 </main>
 
@@ -326,7 +356,7 @@
     var routes = (state && state.routes) || [];
     $("route-count").textContent = routes.length + " total";
     if (!routes.length) {
-      $("routes").innerHTML = '<div class="empty">No routes yet. Use the form above, or create starter routes from the containers below.</div>';
+      $("routes").innerHTML = '<div class="empty">No routes yet. Use the form above, or press Add route on a container below.</div>';
       return;
     }
 
@@ -362,7 +392,7 @@
   function renderContainers() {
     var containers = (state && state.containers) || [];
     if (!containers.length) {
-      $("containers").innerHTML = '<div class="empty">No containers discovered. Is the Docker socket mounted?</div>';
+      $("containers").innerHTML = '<div class="empty">No containers discovered. Check that Docker is reachable from nursery.</div>';
       $("container-names").innerHTML = "";
       return;
     }
@@ -386,6 +416,7 @@
         "<td>" + ports + "</td>" +
         "<td>" + hosts + "</td>" +
         '<td class="right actions nowrap">' +
+          '<button type="button" class="small" data-add-route="' + esc(c.name) + '">Add route</button>' +
           '<button type="button" class="small" data-start="' + esc(c.name) + '"' + (c.running ? " disabled" : "") + ">Start</button>" +
           '<button type="button" class="small danger" data-stop="' + esc(c.name) + '"' + (canStop ? "" : " disabled") + ">Stop</button>" +
         "</td>" +
@@ -429,6 +460,30 @@
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
+  // addRouteFromContainer opens a blank form for a discovered container. The
+  // host is left for the operator to type: nursery cannot know the public
+  // domain, and a placeholder host would silently match nothing.
+  function addRouteFromContainer(name) {
+    var container = (state.containers || []).filter(function (c) { return c.name === name; })[0];
+    var ports = (container && container.ports) || [];
+
+    resetForm();
+    $("container").value = name;
+    if (ports.length === 1) {
+      $("port").value = ports[0];
+    }
+    $("form-mode").textContent = "New route for " + name;
+    $("cancel-edit").classList.remove("hidden");
+    $("host").focus();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+
+    if (ports.length !== 1) {
+      message(ports.length
+        ? name + " exposes " + ports.length + " ports; enter the one to use."
+        : name + " exposes no ports; enter one manually.", "");
+    }
+  }
+
   function resetForm() {
     $("route-form").reset();
     $("original-host").value = "";
@@ -460,6 +515,7 @@
     withBusy(button, api("POST", "/api/routes", payload)).then(function () {
       message("Saved route " + payload.host + ".", "ok");
       resetForm();
+      loadConfig();
       return load(true);
     }).catch(function (err) {
       message(err.message, "error");
@@ -469,20 +525,32 @@
   $("cancel-edit").addEventListener("click", resetForm);
   $("refresh").addEventListener("click", function () { load(false); });
 
-  $("seed").addEventListener("click", function () {
-    var button = $("seed");
-    withBusy(button, api("POST", "/api/seed", {})).then(function (result) {
-      var added = result.added || [];
-      var skipped = result.skipped || [];
-      if (added.length) {
-        message("Added " + added.length + " route" + (added.length === 1 ? "" : "s") + ": " + added.join(", "), "ok");
-      } else {
-        message("No new routes to add.", "");
-      }
-      skipped.forEach(function (s) { message(s.name + ": " + s.reason, ""); });
+  function loadConfig() {
+    var button = $("config-load");
+    return withBusy(button, api("GET", "/api/config")).then(function (data) {
+      $("config-path").textContent = data.path || "";
+      $("config-yaml").value = data.yaml || "";
+      $("config-status").textContent = "Loaded from disk.";
+    }).catch(function (err) {
+      $("config-status").textContent = "";
+      message("Could not load the config file: " + err.message, "error");
+    });
+  }
+
+  $("config-load").addEventListener("click", function () { loadConfig(); });
+
+  $("config-save").addEventListener("click", function () {
+    var button = $("config-save");
+    var text = $("config-yaml").value;
+    $("config-status").textContent = "Saving…";
+    withBusy(button, api("PUT", "/api/config", { yaml: text })).then(function () {
+      $("config-status").textContent = "Saved.";
+      message("Configuration file saved.", "ok");
       return load(true);
     }).catch(function (err) {
+      $("config-status").textContent = "Not saved.";
       message(err.message, "error");
+      return load(true);
     });
   });
 
@@ -497,11 +565,17 @@
       return;
     }
 
+    if (button.dataset.addRoute) {
+      addRouteFromContainer(button.dataset.addRoute);
+      return;
+    }
+
     if (button.dataset.delete) {
       var host = button.dataset["delete"];
       if (!window.confirm("Delete the route for " + host + "?")) { return; }
       withBusy(button, api("DELETE", "/api/routes", { host: host })).then(function () {
         message("Deleted route " + host + ".", "ok");
+        loadConfig();
         return load(true);
       }).catch(function (err) {
         message(err.message, "error");
@@ -544,6 +618,7 @@
   }
 
   load(false).finally(schedulePoll);
+  loadConfig();
 })();
 </script>
 </body>

@@ -200,7 +200,7 @@ func TestStateStillWorksWhenDockerIsDown(t *testing.T) {
 
 func TestMutationsRequireJSON(t *testing.T) {
 	env := newTestEnv(t)
-	req, err := http.NewRequest(http.MethodPost, env.server.URL+"/api/seed", strings.NewReader("host=app"))
+	req, err := http.NewRequest(http.MethodPost, env.server.URL+"/api/routes", strings.NewReader("host=app"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestMutationsRequireJSON(t *testing.T) {
 
 func TestMutationsRejectCrossOrigin(t *testing.T) {
 	env := newTestEnv(t)
-	req, err := http.NewRequest(http.MethodPost, env.server.URL+"/api/seed", strings.NewReader("{}"))
+	req, err := http.NewRequest(http.MethodPost, env.server.URL+"/api/routes", strings.NewReader("{}"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,7 +255,7 @@ func TestSameOrigin(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "http://example.com/api/seed", nil)
+			req := httptest.NewRequest(http.MethodPost, "http://example.com/api/routes", nil)
 			if tc.origin != "" {
 				req.Header.Set("Origin", tc.origin)
 			}
@@ -425,7 +425,7 @@ func TestUpsertValidatesInput(t *testing.T) {
 func TestJSONBodyIsStrict(t *testing.T) {
 	env := newTestEnv(t)
 
-	// /api/seed takes no body, so use an endpoint that does decode one.
+	// Use an endpoint that decodes a body so unknown fields are checked.
 	res, _ := env.do(t, http.MethodPost, "/api/containers/start", map[string]string{"unexpected": "field"})
 	if res.StatusCode != http.StatusBadRequest {
 		t.Errorf("unknown field status = %d, want 400", res.StatusCode)
@@ -446,34 +446,83 @@ func TestJSONBodyIsStrict(t *testing.T) {
 	}
 }
 
-func TestSeedCreatesRoutesFromDocker(t *testing.T) {
-	env := newTestEnv(t,
-		dockerclient.Container{Name: "app", State: "running", Running: true, Ports: []int{3000}},
-		dockerclient.Container{Name: "multi", State: "exited", Ports: []int{3000, 3001}},
-		dockerclient.Container{Name: "noport", State: "exited"},
-	)
+func TestGetConfigReturnsFile(t *testing.T) {
+	env := newTestEnv(t)
+	env.mustRoute(t, store.Route{Host: "app.example.com", Container: "app", Port: 3000})
 
-	res, body := env.do(t, http.MethodPost, "/api/seed", map[string]string{})
+	res, body := env.do(t, http.MethodGet, "/api/config", nil)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", res.StatusCode, body)
 	}
-	var result store.SeedResult
-	if err := json.Unmarshal(body, &result); err != nil {
+	var got configResponse
+	if err := json.Unmarshal(body, &got); err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Added) != 1 || result.Added[0] != "app" {
-		t.Errorf("added = %v, want [app]", result.Added)
+	if got.Path != env.store.Path() {
+		t.Errorf("path = %q, want %q", got.Path, env.store.Path())
 	}
-	if len(result.Skipped) != 2 {
-		t.Errorf("skipped = %v, want 2 entries", result.Skipped)
+	if !strings.Contains(got.YAML, "app.example.com") {
+		t.Errorf("yaml does not contain the saved route:\n%s", got.YAML)
 	}
+}
 
-	route, ok := env.store.Route("app")
-	if !ok {
-		t.Fatal("seed did not create a route for app")
+func TestGetConfigMissingFileReturnsDefault(t *testing.T) {
+	env := newTestEnv(t)
+
+	res, body := env.do(t, http.MethodGet, "/api/config", nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", res.StatusCode, body)
 	}
-	if route.Container != "app" || route.Port != 3000 {
-		t.Errorf("seeded route = %+v, want app:3000", route)
+	var got configResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got.YAML, "version: 1") {
+		t.Errorf("default document is unexpected:\n%s", got.YAML)
+	}
+}
+
+func TestPutConfigReplacesFile(t *testing.T) {
+	env := newTestEnv(t)
+	const body = `# hand-written
+version: 1
+defaults:
+  idle_timeout: 10m
+  start_timeout: 30s
+routes:
+  - host: app.example.com
+    container: app
+    port: 3000
+`
+	res, reply := env.do(t, http.MethodPut, "/api/config", configRequest{YAML: body})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", res.StatusCode, reply)
+	}
+	route, ok := env.store.Route("app.example.com")
+	if !ok || route.Port != 3000 {
+		t.Fatalf("route = %+v, %t, want the replaced route", route, ok)
+	}
+	onDisk, err := os.ReadFile(env.store.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(onDisk) != body {
+		t.Error("the raw save did not write the submitted bytes verbatim")
+	}
+}
+
+func TestPutConfigRejectsInvalidYAML(t *testing.T) {
+	env := newTestEnv(t)
+	env.mustRoute(t, store.Route{Host: "app.example.com", Container: "app", Port: 3000})
+
+	res, body := env.do(t, http.MethodPut, "/api/config", configRequest{
+		YAML: "version: 1\nroutes:\n  - host: bad.example.com\n",
+	})
+	if res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400, body = %s", res.StatusCode, body)
+	}
+	if _, ok := env.store.Route("app.example.com"); !ok {
+		t.Error("a rejected edit dropped the existing route")
 	}
 }
 
@@ -616,24 +665,6 @@ func TestNewRejectsMissingDependencies(t *testing.T) {
 	}
 	if _, err := New(st, mgr, nil, Options{}); err == nil {
 		t.Error("New(nil docker) error = nil, want an error")
-	}
-}
-
-// TestSeedDoesNotCreateTheFileWhenThereIsNothingToAdd protects the rule that a
-// fresh install stays file-less until the operator (or a real seed) makes a
-// change.
-func TestSeedDoesNotCreateTheFileWhenThereIsNothingToAdd(t *testing.T) {
-	env := newTestEnv(t)
-
-	res, body := env.do(t, http.MethodPost, "/api/seed", map[string]string{})
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, body = %s", res.StatusCode, body)
-	}
-	if env.store.Exists() {
-		t.Error("store reports an existing file after a no-op seed")
-	}
-	if _, err := os.Stat(env.store.Path()); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("route file exists after a no-op seed: %v", err)
 	}
 }
 

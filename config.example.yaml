@@ -1,11 +1,12 @@
 # Example nursery route file.
 #
 # Copy this to data/config.yaml (Docker) or config.yaml (local), then edit the
-# route. If the file is absent, nursery seeds one route per container that
-# exposes exactly one TCP port.
+# route. Nursery starts with an empty route table; nothing is seeded
+# automatically.
 #
-# The admin UI rewrites the real file on every save, so comments below its
-# generated header are not preserved.
+# The admin UI can edit this file directly (comments are preserved) or through
+# the route form, which rewrites the file with a generated header and drops
+# comments below it.
 
 version: 1
 

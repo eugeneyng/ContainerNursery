@@ -68,7 +68,8 @@ func New(st *store.Store, mgr *manager.Manager, docker dockerclient.Client, opts
 	a.mux.HandleFunc("GET /api/state", a.handleState)
 	a.mux.HandleFunc("POST /api/routes", a.handleUpsertRoute)
 	a.mux.HandleFunc("DELETE /api/routes", a.handleDeleteRoute)
-	a.mux.HandleFunc("POST /api/seed", a.handleSeed)
+	a.mux.HandleFunc("GET /api/config", a.handleGetConfig)
+	a.mux.HandleFunc("PUT /api/config", a.handlePutConfig)
 	a.mux.HandleFunc("POST /api/containers/start", a.handleStart)
 	a.mux.HandleFunc("POST /api/containers/stop", a.handleStop)
 
@@ -385,29 +386,44 @@ func (a *Admin) handleDeleteRoute(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-// handleSeed creates starter routes for containers that do not have one yet.
-func (a *Admin) handleSeed(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
+// configResponse is the raw YAML editor's view of the route file.
+type configResponse struct {
+	Path string `json:"path"`
+	YAML string `json:"yaml"`
+}
 
-	containers, err := a.docker.List(ctx)
-	if err != nil {
-		writeError(w, http.StatusBadGateway, fmt.Sprintf("list containers: %v", err))
-		return
-	}
+// configRequest is the raw YAML editor's save body.
+type configRequest struct {
+	YAML string `json:"yaml"`
+}
 
-	candidates := make([]store.SeedContainer, 0, len(containers))
-	for _, c := range containers {
-		candidates = append(candidates, store.SeedContainer{Name: c.Name, Ports: c.Ports})
-	}
-
-	result, err := a.store.Seed(candidates)
+// handleGetConfig returns the file as it exists on disk (or a default document
+// when the file has never been written), so the editor shows the real text and
+// comments rather than a re-marshaled copy.
+func (a *Admin) handleGetConfig(w http.ResponseWriter, r *http.Request) {
+	raw, err := a.store.Raw()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	log.Printf("admin: seed added=%v skipped=%d from %s", result.Added, len(result.Skipped), r.RemoteAddr)
-	writeJSON(w, http.StatusOK, result)
+	writeJSON(w, http.StatusOK, configResponse{Path: a.store.Path(), YAML: string(raw)})
+}
+
+// handlePutConfig validates and replaces the whole route file. The store writes
+// the request bytes verbatim, preserving comments and ordering.
+func (a *Admin) handlePutConfig(w http.ResponseWriter, r *http.Request) {
+	var req configRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	log.Printf("admin: replace config %s from %s", a.store.Path(), r.RemoteAddr)
+
+	if err := a.store.Replace([]byte(req.YAML)); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // containerRequest is the shared body for the start and stop endpoints.

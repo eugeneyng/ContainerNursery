@@ -89,23 +89,9 @@ func run() error {
 		return fmt.Errorf("connect to docker: %w", err)
 	}
 
-	// On a fresh install, create one placeholder route per discoverable
-	// container. Seeding is idempotent, but only running it when the file is
-	// missing means a route the operator deliberately deleted does not come
-	// back on the next restart.
-	if !st.Exists() {
-		seedCtx, seedCancel := context.WithTimeout(context.Background(), startupTimeout)
-		result, seedErr := seedFromDocker(seedCtx, docker, st)
-		seedCancel()
-		if seedErr != nil {
-			// An empty route table is still usable through the admin page, so
-			// this is a warning rather than a fatal error.
-			log.Printf("nursery: seed routes: %v", seedErr)
-		} else {
-			logSeedResult(result)
-		}
-	}
-
+	// On a fresh install the route table starts empty. Routes are added by hand
+	// through the admin page (or by editing the YAML file) rather than being
+	// guessed from whichever containers happen to exist at first start.
 	defaults := st.Defaults()
 	mgr, err := manager.New(docker, manager.Options{
 		StartTimeout: time.Duration(defaults.StartTimeout),
@@ -336,29 +322,4 @@ func idleTargets(file store.File) []manager.IdleTarget {
 		})
 	}
 	return targets
-}
-
-// seedFromDocker builds starter routes from the containers Docker knows about.
-func seedFromDocker(ctx context.Context, client dockerclient.Client, st *store.Store) (store.SeedResult, error) {
-	containers, err := client.List(ctx)
-	if err != nil {
-		return store.SeedResult{}, fmt.Errorf("list containers: %w", err)
-	}
-
-	candidates := make([]store.SeedContainer, 0, len(containers))
-	for _, c := range containers {
-		candidates = append(candidates, store.SeedContainer{Name: c.Name, Ports: c.Ports})
-	}
-	return st.Seed(candidates)
-}
-
-// logSeedResult reports the startup seed in one line per outcome. A large
-// number of containers with several ports is common, so the reasons matter.
-func logSeedResult(result store.SeedResult) {
-	if len(result.Added) > 0 {
-		log.Printf("nursery: seeded %d route(s): %s", len(result.Added), strings.Join(result.Added, ", "))
-	}
-	for _, skip := range result.Skipped {
-		log.Printf("nursery: seed skipped %s: %s", skip.Name, skip.Reason)
-	}
 }

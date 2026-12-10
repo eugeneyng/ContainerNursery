@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -151,52 +150,6 @@ func TestReapOnceStopsContainersForDisabledRoutes(t *testing.T) {
 
 	if got := client.StopCount("app"); got != 1 {
 		t.Errorf("Stop called %d times for a disabled route, want 1", got)
-	}
-}
-
-func TestSeedFromDockerCreatesOnlyUnambiguousRoutes(t *testing.T) {
-	st, err := store.Open(t.TempDir() + "/config.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := fake.New(
-		dockerclient.Container{Name: "app", Ports: []int{3000}},
-		dockerclient.Container{Name: "multi", Ports: []int{3000, 3001}},
-		dockerclient.Container{Name: "noport"},
-	)
-
-	result, err := seedFromDocker(context.Background(), client, st)
-	if err != nil {
-		t.Fatalf("seedFromDocker() error = %v", err)
-	}
-	if !reflect.DeepEqual(result.Added, []string{"app"}) {
-		t.Errorf("Added = %v, want [app]", result.Added)
-	}
-	if len(result.Skipped) != 2 {
-		t.Errorf("Skipped = %v, want two entries", result.Skipped)
-	}
-
-	route, ok := st.Route("app")
-	if !ok {
-		t.Fatal("seed did not create the app route")
-	}
-	if route.Container != "app" || route.Port != 3000 {
-		t.Errorf("route = %+v, want app:3000", route)
-	}
-}
-
-func TestSeedFromDockerReportsListFailure(t *testing.T) {
-	st, err := store.Open(t.TempDir() + "/config.yaml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := fake.New()
-	client.ListHook = func(context.Context) ([]dockerclient.Container, error) {
-		return nil, errors.New("daemon unavailable")
-	}
-
-	if _, err := seedFromDocker(context.Background(), client, st); err == nil {
-		t.Fatal("seedFromDocker() error = nil, want the Docker error")
 	}
 }
 
