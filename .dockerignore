@@ -1,0 +1,17 @@
+# Keep the build context small and avoid copying local secrets or state into
+# the image. The Go module cache is rebuilt inside Docker anyway.
+.git
+.gitignore
+Dockerfile
+compose.yaml
+README.md
+
+# Local build artifacts.
+nursery
+*.test
+*.out
+*.bak
+
+# Local route data, if someone runs nursery directly in this directory.
+nursery.yaml
+data/

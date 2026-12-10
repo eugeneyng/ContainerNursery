@@ -1,0 +1,51 @@
+# Example deployment.
+#
+# Nursery must share a Docker network with every container it proxies to. This
+# file creates one network named "nursery" and attaches nursery to it; add the
+# same network to each application you want to manage. Containers can also join
+# it later with `docker network connect nursery <container>`.
+services:
+  nursery:
+    build: .
+    container_name: nursery
+    restart: unless-stopped
+
+    ports:
+      # Data path. Point your front proxy (Nginx Proxy Manager) here.
+      - "8080:8080"
+      # Admin UI. There is no authentication yet, so publishing this port makes
+      # it reachable by anyone who can reach the host. Remove the mapping and
+      # reach it over the Docker network if that is not what you want.
+      - "8081:8081"
+
+    environment:
+      NURSERY_CONFIG: /data/nursery.yaml
+      # Allow routes to point at addresses outside nursery's Docker networks.
+      # Left off so a compromised admin page cannot use nursery as a generic
+      # proxy into the host or the rest of the LAN.
+      NURSERY_ALLOW_EXTERNAL_TARGETS: "false"
+
+    volumes:
+      # Root-equivalent access to the host. See the security note in README.md.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # The route table lives here so it survives container recreation.
+      - nursery-data:/data
+
+    # On Linux the Docker socket is usually root:docker with mode 0660. Adding
+    # the host's docker GID to the container's supplementary groups lets the
+    # non-root user read it. Find the value with:
+    #   stat -c '%g' /var/run/docker.sock
+    # and set DOCKER_GID in the environment, or replace the default below.
+    group_add:
+      - "${DOCKER_GID:-999}"
+
+    networks:
+      - nursery
+
+networks:
+  nursery:
+    # Fixed name so application compose files can declare it as external.
+    name: nursery
+
+volumes:
+  nursery-data:

@@ -29,6 +29,12 @@ go.work.sum
 # env file
 .env
 
+# Nursery build output and runtime data
+/nursery
+/nursery.yaml
+/nursery.yaml.bak
+/data/
+
 # Editor/IDE
 # .idea/
 # .vscode/
