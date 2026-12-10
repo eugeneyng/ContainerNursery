@@ -155,6 +155,7 @@
     <button id="refresh" type="button">Refresh</button>
   </header>
 
+  <div id="notices"></div>
   <div id="messages"></div>
 
   <section class="panel">
@@ -299,8 +300,25 @@
     if (state && state.docker_error) {
       message("Docker is unavailable: " + state.docker_error, "error");
     }
-    if (state && state.allow_external_targets) {
-      message("External targets are enabled. Routes may point outside nursery's Docker networks.", "");
+  }
+
+  // renderNotices is separate from the transient message area: these notes are
+  // derived from the current configuration and should stay visible across polls.
+  function renderNotices() {
+    var box = $("notices");
+    box.innerHTML = "";
+    if (!state) { return; }
+    var routes = state.routes || [];
+
+    if (state.allow_external_targets) {
+      box.innerHTML += '<div class="alert">External targets are enabled. Routes may point outside Docker\'s networks.</div>';
+      return;
+    }
+    var blocked = routes.filter(function (r) { return !!r.target; });
+    if (blocked.length) {
+      box.innerHTML += '<div class="alert error">' + blocked.length + " route" + (blocked.length === 1 ? "" : "s") +
+        " use a target override, but external targets are disabled. " +
+        "Those routes return 403 until NURSERY_ALLOW_EXTERNAL_TARGETS=true.</div>";
     }
   }
 
@@ -382,6 +400,7 @@
     renderSummary();
     renderRoutes();
     renderContainers();
+    renderNotices();
   }
 
   function load(quiet) {

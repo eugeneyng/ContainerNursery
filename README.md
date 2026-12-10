@@ -14,15 +14,17 @@ Containers are stopped after an idle timeout, and the next request wakes them.
 ## Status
 
 The YAML route store, startup configuration, Docker client, container manager,
-and admin UI are implemented and tested. The manager coordinates single-flight
-wakes, waits for healthchecks (or a TCP probe) before declaring a container
-ready, reference-counts active requests, and stops idle containers. The admin
-page lists routes and containers and can create, edit, and delete routes, seed
-starter routes, and start or stop containers by hand.
+data proxy, and admin UI are implemented and tested. The manager coordinates
+single-flight wakes, waits for healthchecks (or a TCP probe) before declaring a
+container ready, reference-counts active requests, and stops idle containers.
+The data listener wakes containers on demand, serves a holding page for page
+requests, waits briefly for mutations and WebSocket handshakes, and forwards
+HTTP and upgraded connections. The admin page lists routes and containers and
+can create, edit, and delete routes, seed starter routes, and start or stop
+containers by hand.
 
-The data proxy and the background idle reaper are the next steps, along with
-wiring everything into `cmd/nursery`, so the binary currently still serves the
-original hello-world handler.
+The background idle reaper and the final `cmd/nursery` wiring are the next
+steps, so the binary currently still serves the original hello-world handler.
 
 The route file format below is the contract those components build on.
 
@@ -74,7 +76,7 @@ defaults:
 routes:
   - host: app.example.com
     container: app        # Docker name used for start/stop
-    target: ""            # optional IP/hostname override; empty = container DNS
+    target: ""            # optional IP/hostname override; needs NURSERY_ALLOW_EXTERNAL_TARGETS=true
     port: 3000
     idle_timeout: 30m     # optional; falls back to defaults
     enabled: true
@@ -87,6 +89,37 @@ domain: `app` will not match a request for `app.example.com`.
 
 A route with `container` set is lifecycle-managed. A route with only `target`
 is an always-on upstream that nursery will proxy to but never start or stop.
+
+## Data path
+
+Requests arrive on `NURSERY_ADDR` with the public host in the `Host` header. The
+route is looked up by that host; missing and disabled routes both return 404.
+The front proxy must pass the original `Host` header through (Nginx Proxy
+Manager does by default); if it rewrites `Host` to nursery's own address, no
+route will match.
+
+- **GET and HEAD** for a sleeping container return a small holding page
+  immediately. The container wakes in the background and the page refreshes
+  itself every couple of seconds until the real application answers.
+- **POST, PUT, PATCH, DELETE, and WebSocket handshakes** wait inline (30 seconds
+  by default). If the container is still not ready, nursery returns
+  `503 Service Unavailable` with `Retry-After: 5`. The wake keeps running, so a
+  retry usually succeeds.
+- **WebSockets** are relayed natively by `httputil.ReverseProxy`; the request
+  reference count stays held for the life of the connection, so the idle reaper
+  cannot stop the container mid-session.
+- **Forwarding headers:** the public `Host` header is preserved, and
+  `X-Forwarded-For` / `X-Forwarded-Host` are set. An existing
+  `X-Forwarded-Proto` from the front proxy is preserved so applications know the
+  client used HTTPS even though nursery's own hop is HTTP.
+
+Nursery trusts the front proxy. Do not expose the data listener directly to
+clients that can forge `X-Forwarded-*` headers.
+
+An explicit `target` is treated as an external address and is refused with 403
+unless `NURSERY_ALLOW_EXTERNAL_TARGETS=true`. Without the override, nursery
+dials the container name through Docker's embedded DNS, which keeps it from
+becoming a general-purpose proxy into the host or the LAN.
 
 ## Admin UI
 
@@ -112,7 +145,7 @@ that blocks drive-by browser requests, but it is **not** authentication.
 | `NURSERY_ADMIN_ADDR` | `0.0.0.0:8081` | Admin UI listener |
 | `NURSERY_CONFIG` | `nursery.yaml` | Route YAML path |
 | `DOCKER_HOST` | client default | Docker endpoint (usually the socket) |
-| `NURSERY_ALLOW_EXTERNAL_TARGETS` | `false` | Permit targets outside Docker networks |
+| `NURSERY_ALLOW_EXTERNAL_TARGETS` | `false` | Permit explicit `target` overrides outside Docker DNS |
 
 ## Security
 

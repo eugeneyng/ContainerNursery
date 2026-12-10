@@ -54,6 +54,21 @@ func healthyOnStart(c *dockerclient.Container) {
 	c.Health = dockerclient.HealthHealthy
 }
 
+// waitForState polls the manager until it reaches want, failing the test if that
+// takes longer than a couple of seconds. It is used for the asynchronous paths
+// that have no caller left to synchronize with.
+func waitForState(t *testing.T, m *Manager, name string, want State) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if m.Status(name).State == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("container %q did not reach state %q (last state %q)", name, want, m.Status(name).State)
+}
+
 func TestAcquireWakesStoppedContainer(t *testing.T) {
 	f := fake.New(dockerclient.Container{Name: "app", State: "exited", Health: dockerclient.HealthNone})
 	f.OnStart = healthyOnStart
@@ -106,6 +121,188 @@ func TestWakeStartsWithoutHoldingARequest(t *testing.T) {
 	}
 	if !status.LastUsed.Equal(clk.Now()) {
 		t.Errorf("LastUsed = %s, want %s", status.LastUsed, clk.Now())
+	}
+}
+
+func TestTryAcquireOnlySucceedsWhenRunning(t *testing.T) {
+	f := fake.New(dockerclient.Container{Name: "app", State: "exited"})
+	f.OnStart = healthyOnStart
+	m := newTestManager(t, f, Options{})
+
+	release, ready, err := m.TryAcquire(Target{Container: "app", Port: 3000})
+	if err != nil {
+		t.Fatalf("TryAcquire() error = %v", err)
+	}
+	if ready {
+		t.Fatal("TryAcquire() ready = true for a stopped container")
+	}
+	if release != nil {
+		t.Error("TryAcquire() returned a release function for a stopped container")
+	}
+	if got := f.StartCount("app"); got != 0 {
+		t.Errorf("Start called %d times; TryAcquire must not wake anything", got)
+	}
+
+	release, err = m.Acquire(context.Background(), Target{Container: "app", Port: 3000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+
+	release, ready, err = m.TryAcquire(Target{Container: "app", Port: 3000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ready {
+		t.Fatal("TryAcquire() ready = false for a running container")
+	}
+	if got := m.Status("app").Active; got != 1 {
+		t.Errorf("Active = %d, want 1", got)
+	}
+	release()
+	if got := m.Status("app").Active; got != 0 {
+		t.Errorf("Active after release = %d, want 0", got)
+	}
+
+	if _, _, err := m.TryAcquire(Target{Container: "app", Port: 0}); err == nil {
+		t.Error("TryAcquire() with port 0 error = nil, want an error")
+	}
+}
+
+func TestTryAcquireTreatsExternalTargetAsReady(t *testing.T) {
+	m := newTestManager(t, fake.New(), Options{})
+	release, ready, err := m.TryAcquire(Target{Address: "10.0.0.5", Port: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ready {
+		t.Error("TryAcquire() ready = false for an external target")
+	}
+	release()
+}
+
+func TestWakeAsyncDeduplicates(t *testing.T) {
+	f := fake.New(dockerclient.Container{Name: "app", State: "exited"})
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	var once sync.Once
+	f.StartHook = func(_ context.Context, name string) error {
+		once.Do(func() { close(started) })
+		<-unblock
+		c, _ := f.Get(name)
+		c.Running = true
+		c.State = "running"
+		c.Health = dockerclient.HealthHealthy
+		f.Set(c)
+		return nil
+	}
+	m := newTestManager(t, f, Options{})
+
+	m.WakeAsync(Target{Container: "app", Port: 3000})
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("background wake did not start")
+	}
+	// These must join the in-flight wake rather than launch more goroutines.
+	m.WakeAsync(Target{Container: "app", Port: 3000})
+	m.WakeAsync(Target{Container: "app", Port: 3000})
+
+	close(unblock)
+	waitForState(t, m, "app", StateRunning)
+	if got := f.StartCount("app"); got != 1 {
+		t.Errorf("Start called %d times, want 1", got)
+	}
+}
+
+func TestAcquireTimeoutDoesNotAbortTheStart(t *testing.T) {
+	f := fake.New(dockerclient.Container{Name: "app", State: "exited"})
+	unblock := make(chan struct{})
+	f.StartHook = func(_ context.Context, name string) error {
+		<-unblock
+		c, _ := f.Get(name)
+		c.Running = true
+		c.State = "running"
+		c.Health = dockerclient.HealthHealthy
+		f.Set(c)
+		return nil
+	}
+	m := newTestManager(t, f, Options{StartTimeout: 2 * time.Second})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if _, err := m.Acquire(ctx, Target{Container: "app", Port: 3000}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Acquire() error = %v, want context.DeadlineExceeded", err)
+	}
+
+	// The caller gave up, but the container must still finish waking so the
+	// next request finds it ready.
+	close(unblock)
+	waitForState(t, m, "app", StateRunning)
+	if got := f.StartCount("app"); got != 1 {
+		t.Errorf("Start called %d times, want 1", got)
+	}
+}
+
+func TestConcurrentWaitersShareStartFailure(t *testing.T) {
+	f := fake.New(dockerclient.Container{Name: "app", State: "exited"})
+	started := make(chan struct{})
+	fail := make(chan struct{})
+	var once sync.Once
+	f.StartHook = func(context.Context, string) error {
+		once.Do(func() { close(started) })
+		<-fail
+		return errors.New("start failed")
+	}
+	m := newTestManager(t, f, Options{})
+
+	results := make(chan error, 2)
+	go func() {
+		_, err := m.Acquire(context.Background(), Target{Container: "app", Port: 3000})
+		results <- err
+	}()
+	<-started
+	go func() {
+		_, err := m.Acquire(context.Background(), Target{Container: "app", Port: 3000})
+		results <- err
+	}()
+	// Give the second caller time to observe Starting and wait on the same
+	// transition instead of claiming a new one.
+	time.Sleep(10 * time.Millisecond)
+	close(fail)
+
+	for i := 0; i < 2; i++ {
+		if err := <-results; err == nil {
+			t.Error("Acquire() error = nil, want the shared start failure")
+		}
+	}
+	if got := f.StartCount("app"); got != 1 {
+		t.Errorf("Start called %d times, want 1 shared attempt", got)
+	}
+}
+
+func TestMarkUnavailableOnlyChangesRunningState(t *testing.T) {
+	f := fake.New(
+		dockerclient.Container{Name: "app", State: "running", Running: true},
+		dockerclient.Container{Name: "idle", State: "exited"},
+	)
+	m := newTestManager(t, f, Options{})
+	if err := m.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	m.MarkUnavailable("app", "connection refused")
+	app := m.Status("app")
+	if app.State != StateUnknown {
+		t.Errorf("state = %q, want unknown", app.State)
+	}
+	if app.LastError != "connection refused" {
+		t.Errorf("LastError = %q, want the reason", app.LastError)
+	}
+
+	m.MarkUnavailable("idle", "ignored")
+	if got := m.Status("idle").State; got != StateStopped {
+		t.Errorf("stopped container state = %q, want stopped", got)
 	}
 }
 

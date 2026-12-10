@@ -92,6 +92,16 @@ type Manager struct {
 
 	mu       sync.Mutex
 	backends map[string]*backend
+	waking   map[string]struct{}
+}
+
+// transition is one in-flight state change. Waiters receive on done and then
+// read err; the owner writes err and closes done while holding the backend
+// lock. Closing the channel gives waiters a happens-before edge, so err can be
+// read without holding the lock after the receive.
+type transition struct {
+	done chan struct{}
+	err  error
 }
 
 // backend is the mutable state for one container. All fields are guarded by mu.
@@ -106,7 +116,7 @@ type backend struct {
 	startedAt  time.Time
 	lastUsed   time.Time
 	lastErr    string
-	transition chan struct{}
+	transition *transition
 }
 
 // New creates a manager. A nil client is a programming error, not a user error,
@@ -143,6 +153,7 @@ func New(client dockerclient.Client, opts Options) (*Manager, error) {
 		now:          opts.Now,
 		probe:        tcpProbe,
 		backends:     make(map[string]*backend),
+		waking:       make(map[string]struct{}),
 	}, nil
 }
 
@@ -163,9 +174,14 @@ func (m *Manager) backend(name string) *backend {
 // safe to call more than once.
 //
 // Concurrent callers for the same stopped container coordinate through the
-// state machine: one performs the start and readiness check, the rest wait and
-// then share the result. That is the singleflight behavior that keeps a burst
-// of traffic from starting the same container many times.
+// state machine: one transition is claimed, the start runs in its own
+// goroutine, and every caller waits on that transition. That is the
+// singleflight behavior that keeps a burst of traffic from starting the same
+// container many times.
+//
+// The start itself is detached from ctx. If the caller gives up (a browser
+// navigates away, a proxy timeout fires), the container still finishes waking
+// for the requests queued behind it; only the wait is abandoned.
 func (m *Manager) Acquire(ctx context.Context, target Target) (func(), error) {
 	return m.acquire(ctx, target, true)
 }
@@ -179,6 +195,67 @@ func (m *Manager) Acquire(ctx context.Context, target Target) (func(), error) {
 func (m *Manager) Wake(ctx context.Context, target Target) error {
 	_, err := m.acquire(ctx, target, false)
 	return err
+}
+
+// WakeAsync starts a wake in the background and returns immediately.
+//
+// Only one background wake per container is allowed at a time. That matters
+// because a holding page reloads every couple of seconds: without the guard,
+// each reload would launch another goroutine, and after a failed start those
+// goroutines would take turns retrying Docker in a tight loop. With it, a reload
+// during a start joins the existing attempt; the next reload after a failure
+// tries again.
+func (m *Manager) WakeAsync(target Target) {
+	if target.Container == "" {
+		return
+	}
+
+	m.mu.Lock()
+	if _, exists := m.waking[target.Container]; exists {
+		m.mu.Unlock()
+		return
+	}
+	m.waking[target.Container] = struct{}{}
+	m.mu.Unlock()
+
+	go func() {
+		defer func() {
+			m.mu.Lock()
+			delete(m.waking, target.Container)
+			m.mu.Unlock()
+		}()
+		// There is deliberately no timeout here: Wake's own internal start
+		// timeout bounds the work, and the goroutine must not be canceled by
+		// whichever HTTP request happened to trigger it.
+		_ = m.Wake(context.Background(), target)
+	}()
+}
+
+// TryAcquire is the non-blocking form of Acquire: it succeeds only when the
+// container is already running and ready.
+//
+// The holding page uses this to decide between forwarding immediately and
+// showing the "starting" page. Doing the state check and the active-count
+// increment under one lock also closes the race where the idle reaper stops a
+// container between "it looks running" and "count this request".
+func (m *Manager) TryAcquire(target Target) (release func(), ready bool, err error) {
+	if target.Container == "" {
+		return func() {}, true, nil
+	}
+	if target.Port < 1 || target.Port > 65535 {
+		return nil, false, fmt.Errorf("container %q: port %d is invalid", target.Container, target.Port)
+	}
+
+	b := m.backend(target.Container)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.state != StateRunning {
+		return nil, false, nil
+	}
+	b.active++
+	b.lastUsed = m.now()
+	return m.releaseFunc(b), true, nil
 }
 
 // acquire is the shared implementation behind Acquire and Wake. When hold is
@@ -215,65 +292,84 @@ func (m *Manager) acquire(ctx context.Context, target Target, hold bool) (func()
 			}
 			return func() {}, nil
 
-		case StateStarting, StateStopping:
-			// Someone else owns the transition. Wait for it, then re-evaluate;
-			// after a stop we may need to start, and after a start we are ready.
-			wait := b.transition
+		case StateStarting:
+			// A start is already in flight. Wait for it, then either take a
+			// ready container or report the start's error to every waiter.
+			t := b.transition
 			b.mu.Unlock()
-			if wait == nil {
+			if t == nil {
 				continue
 			}
-			if err := waitFor(ctx, wait); err != nil {
+			if err := waitFor(ctx, t.done); err != nil {
+				return nil, err
+			}
+			if t.err != nil {
+				return nil, t.err
+			}
+
+		case StateStopping:
+			// A stop is in flight. Wait for it, then start the container again
+			// if the caller still needs it.
+			t := b.transition
+			b.mu.Unlock()
+			if t == nil {
+				continue
+			}
+			if err := waitFor(ctx, t.done); err != nil {
 				return nil, err
 			}
 
 		default:
-			// Claim the transition. Only the goroutine that sets Starting runs
-			// the Docker calls; everyone else sees Starting and waits.
+			// Claim the transition. The start itself runs in a separate
+			// goroutine so this caller's context only bounds how long it is
+			// willing to wait, not how long the container is allowed to boot.
+			t := &transition{done: make(chan struct{})}
 			b.state = StateStarting
-			b.transition = make(chan struct{})
+			b.transition = t
 			b.lastErr = ""
 			b.mu.Unlock()
 
-			err := m.startAndWait(ctx, target)
+			go m.runStart(b, t, target)
 
-			b.mu.Lock()
-			wait := b.transition
-			if err != nil {
-				// "Not found" means the route points at a container that no
-				// longer exists; keep that distinct from a failed boot.
-				if errors.Is(err, dockerclient.ErrNotFound) {
-					b.state = StateUnknown
-				} else {
-					b.state = StateStopped
-				}
-				b.lastErr = err.Error()
-				b.transition = nil
-				b.mu.Unlock()
-				if wait != nil {
-					close(wait)
-				}
+			if err := waitFor(ctx, t.done); err != nil {
 				return nil, err
 			}
-
-			now := m.now()
-			b.state = StateRunning
-			b.startedAt = now
-			b.lastUsed = now
-			if hold {
-				b.active++
+			if t.err != nil {
+				return nil, t.err
 			}
-			b.transition = nil
-			b.mu.Unlock()
-			if wait != nil {
-				close(wait)
-			}
-			if hold {
-				return m.releaseFunc(b), nil
-			}
-			return func() {}, nil
 		}
 	}
+}
+
+// runStart performs one container start and readiness check, then publishes the
+// result. It always runs on its own goroutine: callers wait on t.done with
+// their own contexts, so a slow boot does not pin a request handler and a
+// canceled request does not abort work other requests are waiting for.
+func (m *Manager) runStart(b *backend, t *transition, target Target) {
+	err := m.startAndWait(target)
+
+	b.mu.Lock()
+	if err != nil {
+		// "Not found" means the route points at a container that no longer
+		// exists; keep that distinct from a failed boot.
+		if errors.Is(err, dockerclient.ErrNotFound) {
+			b.state = StateUnknown
+		} else {
+			b.state = StateStopped
+		}
+		b.lastErr = err.Error()
+	} else {
+		now := m.now()
+		b.state = StateRunning
+		b.startedAt = now
+		b.lastUsed = now
+		b.lastErr = ""
+	}
+	t.err = err
+	b.transition = nil
+	b.mu.Unlock()
+
+	close(t.done)
 }
 
 // releaseFunc returns an idempotent decrementer for one acquired request.
@@ -293,11 +389,11 @@ func (m *Manager) releaseFunc(b *backend) func() {
 
 // startAndWait starts the container and blocks until it is genuinely ready.
 //
-// The Docker calls are detached from the caller's cancellation on purpose: a
-// browser that navigates away mid-wake should not abort a start that other
-// queued requests are waiting on. StartTimeout still bounds the work.
-func (m *Manager) startAndWait(parent context.Context, target Target) error {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), m.startTimeout)
+// It always runs detached from any request: a browser that navigates away
+// mid-wake should not abort a start that other queued requests are waiting on.
+// StartTimeout still bounds the work.
+func (m *Manager) startAndWait(target Target) error {
+	ctx, cancel := context.WithTimeout(context.Background(), m.startTimeout)
 	defer cancel()
 
 	if err := m.client.Start(ctx, target.Container); err != nil {
@@ -306,7 +402,7 @@ func (m *Manager) startAndWait(parent context.Context, target Target) error {
 	if err := m.waitReady(ctx, target); err != nil {
 		// Do not leave behind a container that booted but never became usable.
 		// Best effort: the original readiness error is the useful one.
-		stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(parent), m.stopTimeout+5*time.Second)
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), m.stopTimeout+5*time.Second)
 		_ = m.client.Stop(stopCtx, target.Container, m.stopTimeout)
 		stopCancel()
 		return fmt.Errorf("wake %s: %w", target.Container, err)
@@ -400,12 +496,12 @@ func (m *Manager) stop(ctx context.Context, name string, force bool, guard func(
 			return false, nil
 
 		case StateStarting, StateStopping:
-			wait := b.transition
+			t := b.transition
 			b.mu.Unlock()
-			if wait == nil {
+			if t == nil {
 				continue
 			}
-			if err := waitFor(ctx, wait); err != nil {
+			if err := waitFor(ctx, t.done); err != nil {
 				return false, err
 			}
 
@@ -418,8 +514,9 @@ func (m *Manager) stop(ctx context.Context, name string, force bool, guard func(
 				b.mu.Unlock()
 				return false, ErrBusy
 			}
+			t := &transition{done: make(chan struct{})}
 			b.state = StateStopping
-			b.transition = make(chan struct{})
+			b.transition = t
 			b.mu.Unlock()
 
 			// Once a stop has been committed to, finish it even if the admin
@@ -430,7 +527,6 @@ func (m *Manager) stop(ctx context.Context, name string, force bool, guard func(
 			cancel()
 
 			b.mu.Lock()
-			wait := b.transition
 			if err != nil {
 				// The container may still be running. Say so, so the reaper
 				// can try again instead of assuming it is down.
@@ -440,11 +536,10 @@ func (m *Manager) stop(ctx context.Context, name string, force bool, guard func(
 				b.state = StateStopped
 				b.lastErr = ""
 			}
+			t.err = err
 			b.transition = nil
 			b.mu.Unlock()
-			if wait != nil {
-				close(wait)
-			}
+			close(t.done)
 			return err == nil, err
 		}
 	}
@@ -580,6 +675,28 @@ func (m *Manager) Sync(ctx context.Context) error {
 		b.mu.Unlock()
 	}
 	return nil
+}
+
+// MarkUnavailable records that a container stopped serving traffic even though
+// the manager believed it was running. That happens when the process crashed,
+// Docker stopped it externally, or the network path broke.
+//
+// The state drops to Unknown so the next request tries a wake instead of
+// trusting a stale Running flag. An in-flight start or stop owns the truth and
+// is left alone.
+func (m *Manager) MarkUnavailable(name, reason string) {
+	if name == "" {
+		return
+	}
+	b := m.backend(name)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state == StateRunning {
+		b.state = StateUnknown
+		if reason != "" {
+			b.lastErr = reason
+		}
+	}
 }
 
 // Status is a point-in-time view for the admin page.
