@@ -2,6 +2,7 @@
 # the image. The Go module cache is rebuilt inside Docker anyway.
 .git
 .gitignore
+.github
 Dockerfile
 compose.yaml
 README.md

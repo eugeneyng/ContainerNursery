@@ -1,11 +1,13 @@
 services:
   nursery:
-    build: .
+    # Override with NURSERY_IMAGE in .env to use Docker Hub instead:
+    #   NURSERY_IMAGE=squeegene/containernursery:latest
+    image: "${NURSERY_IMAGE:-ghcr.io/eugeneyng/containernursery:latest}"
     container_name: nursery
     environment:
-      # Point this at an existing socket proxy if you run one. The bundled
-      # docker-socket-proxy service below is the default.
-      DOCKER_HOST: "${NURSERY_DOCKER_HOST:-tcp://docker-socket-proxy:2375}"
+      # Required: point this at your Docker socket proxy on the nursery network.
+      # Set it in .env, e.g. NURSERY_DOCKER_HOST=tcp://socket-proxy:2375
+      DOCKER_HOST: "${NURSERY_DOCKER_HOST:?set NURSERY_DOCKER_HOST to your socket proxy}"
     networks:
       - nursery
     ports:
@@ -16,23 +18,22 @@ services:
     volumes:
       - ./data:/data
 
-  # Read-only Docker API proxy. It is the only service that touches the socket,
-  # so nursery runs unprivileged without group_add or DOCKER_GID. Delete this
-  # service and set NURSERY_DOCKER_HOST if you already have a proxy.
-  docker-socket-proxy:
-    image: tecnativa/docker-socket-proxy:lts
-    container_name: docker-socket-proxy
-    environment:
-      CONTAINERS: "1"    # list and inspect
-      POST: "1"          # method gate; the ALLOW_* flags below limit it
-      ALLOW_START: "1"   # POST /containers/{id}/start
-      ALLOW_STOP: "1"    # POST /containers/{id}/stop
-      # PING and VERSION are allowed by default; nothing else is exposed.
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-    networks:
-      - nursery
-    restart: unless-stopped
+  # Disabled because this host already runs a socket proxy. Uncomment to use
+  # the bundled one, then set NURSERY_DOCKER_HOST=tcp://docker-socket-proxy:2375.
+  #
+  # docker-socket-proxy:
+  #   image: tecnativa/docker-socket-proxy:lts
+  #   container_name: docker-socket-proxy
+  #   environment:
+  #     CONTAINERS: "1"    # list and inspect
+  #     POST: "1"          # method gate; the ALLOW_* flags below limit it
+  #     ALLOW_START: "1"   # POST /containers/{id}/start
+  #     ALLOW_STOP: "1"    # POST /containers/{id}/stop
+  #   volumes:
+  #     - /var/run/docker.sock:/var/run/docker.sock:ro
+  #   networks:
+  #     - nursery
+  #   restart: unless-stopped
 
 networks:
   nursery:

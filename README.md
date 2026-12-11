@@ -31,7 +31,8 @@ The route file format below is the contract everything builds on.
 ## Quick start
 
 ```sh
-docker compose up --build
+docker compose pull
+docker compose up -d
 ```
 
 The data listener is on `:8080` (point the front proxy at it) and the admin
@@ -39,27 +40,36 @@ listener is on `127.0.0.1:8081` in the bundled compose file. Open
 `http://localhost:8081` for the admin page. A fresh install starts with an empty
 route table; add routes by hand (or edit `data/config.yaml`).
 
+The compose file runs the published image. To build it yourself instead:
+
+```sh
+docker build -t ghcr.io/eugeneyng/containernursery:latest .
+```
+
 Route data lives in `./data` on the host, bind-mounted at `/data` in the
 container. The container runs as `${PUID:-1000}:${PGID:-1000}`, so files it
 writes are owned by your user. If your uid or gid is not 1000, override them:
 
 ```sh
-PUID="$(id -u)" PGID="$(id -g)" docker compose up --build
+PUID="$(id -u)" PGID="$(id -g)" docker compose up -d
 ```
 
 Docker access goes through a read-only socket proxy rather than a mounted
-socket, so there is no `DOCKER_GID` to configure. The bundled
-`docker-socket-proxy` service is the default. If you already run one, delete
-that service and point nursery at it:
+socket, so there is no `DOCKER_GID` to configure. The compose file expects an
+existing proxy and requires `NURSERY_DOCKER_HOST`:
 
 ```sh
-NURSERY_DOCKER_HOST=tcp://your-proxy:2375 docker compose up --build
+# .env
+NURSERY_DOCKER_HOST=tcp://your-proxy:2375
 ```
 
 The proxy must be on the same Docker network as nursery. It needs the
 `CONTAINERS` section plus `POST`, `ALLOW_START`, and `ALLOW_STOP`: `POST` opens
 the non-GET method gate and the two `ALLOW_*` flags limit it to start and stop.
 Without `POST`, start/stop returns 403 even though the other flags are set.
+
+To use the bundled proxy instead, uncomment the `docker-socket-proxy` service
+in `compose.yaml` and set `NURSERY_DOCKER_HOST=tcp://docker-socket-proxy:2375`.
 
 To start from a hand-written route file, copy `config.example.yaml` to
 `data/config.yaml` before the first start:
@@ -84,6 +94,28 @@ networks:
 
 `container_name` is required because Compose otherwise generates names like
 `project-app-1`, and nursery routes by exact container name.
+
+## Container image
+
+Images are published to both registries:
+
+- `ghcr.io/eugeneyng/containernursery`
+- `squeegene/containernursery` (Docker Hub)
+
+Tags:
+
+- `latest` — the most recent `main` or `v*` tag build
+- `main` — the newest commit on `main`
+- `1.2.3`, `1.2` — from a `v1.2.3` git tag
+- `sha-<commit>` — immutable per-commit tag
+
+Images support `linux/amd64` and `linux/arm64`. The compose file uses GHCR by
+default; set `NURSERY_IMAGE=squeegene/containernursery:latest` in `.env` to use
+Docker Hub.
+
+A private GHCR package needs `docker login ghcr.io` with a GitHub token that has
+`read:packages`; a private Docker Hub repository needs the usual Docker Hub
+login. Public images need no authentication.
 
 ## Route configuration
 
@@ -118,6 +150,43 @@ still supply the public host.
 
 A route with `container` set is lifecycle-managed. A route with only `target`
 is an always-on upstream that nursery will proxy to but never start or stop.
+
+## Multi-container stacks
+
+Nursery manages exactly one container per route. Docker's `start` does not
+honor Compose `depends_on` (that only orders `docker compose up`), so nursery
+cannot wake a whole stack from a single route.
+
+Route only the container that serves HTTP, and keep its dependencies running:
+
+```yaml
+routes:
+  - host: app.example.com
+    container: app-web
+    port: 8000
+```
+
+```yaml
+services:
+  app-web:
+    container_name: app-web
+  app-broker:
+    container_name: app-broker
+    restart: unless-stopped
+  app-db:
+    container_name: app-db
+    restart: unless-stopped
+```
+
+- Add a route only for the HTTP entrypoint. It is the only container the idle
+  reaper starts and stops.
+- Do not add dependencies to the route table, and do not press **Add route**
+  for them; the reaper never stops containers that have no route.
+- Dependencies must be up before the entrypoint can pass readiness. Use
+  `restart: unless-stopped` so they survive reboots and crashes.
+- Only the entrypoint scales to zero; dependencies keep their memory
+  allocation. Full-stack scale-to-zero (start in order, stop together) is not
+  implemented.
 
 ## Data path
 
@@ -154,6 +223,8 @@ becoming a general-purpose proxy into the host or the LAN.
 
 - **Startup:** nursery pings Docker, adopts containers Docker reports as
   running, and only then starts the listeners.
+- **Dependencies:** a multi-container stack's dependencies are not started
+  automatically; see [Multi-container stacks](#multi-container-stacks).
 - **Waking:** a start is shared by every concurrent request for that container.
   Readiness prefers the image's healthcheck; containers without one fall back
   to a TCP connection to `container:port`.
@@ -206,19 +277,31 @@ that the running process has not reloaded yet.
 | `DOCKER_HOST` | client default | Docker endpoint, read directly by the Docker SDK (the compose file points it at the socket proxy) |
 | `NURSERY_ALLOW_EXTERNAL_TARGETS` | `false` | Permit explicit `target` overrides outside Docker DNS |
 
+The bundled compose file also reads `NURSERY_IMAGE` (defaults to the GHCR image)
+and `NURSERY_DOCKER_HOST` (required; the socket proxy endpoint).
+
 ## Security
 
 Two things are intentionally blunt right now:
 
 - **The Docker socket is root-equivalent.** Anyone who can use it can control
-  the host. The bundled compose file mounts it read-only into a socket proxy
-  that only exposes the container list/inspect/start/stop endpoints; nursery
-  itself never sees the socket.
+  the host. Run a socket proxy that only exposes the container
+  list/inspect/start/stop endpoints; nursery itself never needs the socket. The
+  compose file includes an example proxy service, commented out for hosts that
+  already run one.
 - **The admin UI has no authentication** and the binary binds it to `0.0.0.0`
   by default. The bundled compose file publishes it on `127.0.0.1` only,
   because the raw YAML editor and container controls are equivalent to host
   access. Do not expose port 8081 through the front proxy until authentication
   exists.
+
+## Inspiration
+
+Nursery is inspired by
+[ItsEcholot/ContainerNursery](https://github.com/ItsEcholot/ContainerNursery),
+a Node.js reverse proxy that sleeps idle Docker containers and wakes them on
+demand. This project reimplements that idea in Go, with a YAML route file and
+an admin API instead of the original configuration model.
 
 ## Development
 
