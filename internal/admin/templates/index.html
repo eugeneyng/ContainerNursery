@@ -135,7 +135,7 @@
   }
   .badge.running, .badge.healthy { color: var(--ok); }
   .badge.starting { color: var(--warn); }
-  .badge.stopping, .badge.unhealthy, .badge.unknown { color: var(--danger); }
+  .badge.stopping, .badge.unhealthy, .badge.unknown, .badge.missing { color: var(--danger); }
   .badge.external { color: var(--accent); }
   .empty { color: var(--muted); padding: 14px 2px; }
   .alert {
@@ -342,13 +342,17 @@
 
     if (state.allow_external_targets) {
       box.innerHTML += '<div class="alert">External targets are enabled. Routes may point outside Docker\'s networks.</div>';
-      return;
+    } else {
+      var blocked = routes.filter(function (r) { return !!r.target; });
+      if (blocked.length) {
+        box.innerHTML += '<div class="alert error">' + blocked.length + " route" + (blocked.length === 1 ? "" : "s") +
+          " use a target override, but external targets are disabled. " +
+          "Those routes return 403 until NURSERY_ALLOW_EXTERNAL_TARGETS=true.</div>";
+      }
     }
-    var blocked = routes.filter(function (r) { return !!r.target; });
-    if (blocked.length) {
-      box.innerHTML += '<div class="alert error">' + blocked.length + " route" + (blocked.length === 1 ? "" : "s") +
-        " use a target override, but external targets are disabled. " +
-        "Those routes return 403 until NURSERY_ALLOW_EXTERNAL_TARGETS=true.</div>";
+    if (state.recreate_missing) {
+      box.innerHTML += '<div class="alert ok">Missing containers are recreated from saved blueprints in ' +
+        '<span class="mono">' + esc(state.blueprint_dir || "the data directory") + "</span>.</div>";
     }
   }
 
@@ -361,8 +365,12 @@
     }
 
     var rows = routes.map(function (r) {
+      var blueprint = r.container && r.blueprint
+        ? ' <span class="chip" title="A saved blueprint can recreate this container">blueprint</span>'
+        : "";
       var backend = r.container
-        ? '<span class="mono">' + esc(r.container) + "</span>" + (r.target ? '<div class="sub mono">via ' + esc(r.target) + "</div>" : "")
+        ? '<span class="mono">' + esc(r.container) + "</span>" + blueprint +
+          (r.target ? '<div class="sub mono">via ' + esc(r.target) + "</div>" : "")
         : '<span class="mono">' + esc(r.target) + "</span>";
       var status = r.state === "external" ? badge("external") : badge(r.state || "unknown");
       if (r.last_error) {

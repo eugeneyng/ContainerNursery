@@ -25,6 +25,8 @@ requests, waits briefly for mutations and WebSocket handshakes, and forwards
 HTTP and upgraded connections. The admin page lists routes and containers and
 can create, edit, and delete routes, prefill a route from a discovered
 container, edit the YAML file directly, and start or stop containers by hand.
+Missing-container recreation is available as an opt-in safety net for
+`docker prune`; see [Surviving Docker prune](#surviving-docker-prune).
 
 The route file format below is the contract everything builds on.
 
@@ -54,9 +56,9 @@ writes are owned by your user. If your uid or gid is not 1000, override them:
 PUID="$(id -u)" PGID="$(id -g)" docker compose up -d
 ```
 
-Docker access goes through a read-only socket proxy rather than a mounted
-socket, so there is no `DOCKER_GID` to configure. The compose file expects an
-existing proxy and requires `NURSERY_DOCKER_HOST`:
+Docker access goes through a socket proxy rather than a mounted socket, so
+there is no `DOCKER_GID` to configure. The compose file expects an existing
+proxy and requires `NURSERY_DOCKER_HOST`:
 
 ```sh
 # .env
@@ -64,9 +66,14 @@ NURSERY_DOCKER_HOST=tcp://your-proxy:2375
 ```
 
 The proxy must be on the same Docker network as nursery. It needs the
-`CONTAINERS` section plus `POST`, `ALLOW_START`, and `ALLOW_STOP`: `POST` opens
-the non-GET method gate and the two `ALLOW_*` flags limit it to start and stop.
-Without `POST`, start/stop returns 403 even though the other flags are set.
+`CONTAINERS` section plus `POST`: `POST` opens the non-GET method gate and
+`CONTAINERS` permits list, inspect, start, and stop. With Tecnativa's proxy that
+combination also permits container create and remove; the `ALLOW_START` /
+`ALLOW_STOP` flags are redundant there. A stricter proxy may gate start and stop
+separately, in which case add those allowances too. If missing-container
+recreation is enabled, add the `NETWORKS` section as well so recreated
+containers can be reattached to their networks. Without `POST`, mutations return
+403 even though the section flags are set.
 
 To use the bundled proxy instead, uncomment the `docker-socket-proxy` service
 in `compose.yaml` and set `NURSERY_DOCKER_HOST=tcp://docker-socket-proxy:2375`.
@@ -188,6 +195,77 @@ services:
   allocation. Full-stack scale-to-zero (start in order, stop together) is not
   implemented.
 
+## Surviving Docker prune
+
+Nursery deliberately stops idle containers, and `docker container prune` (or
+`docker system prune`) deletes exactly that kind of container. Once Docker has
+removed it, `docker start` has nothing to start.
+
+Enable recreation when that tradeoff is acceptable:
+
+```yaml
+# compose.yaml
+environment:
+  NURSERY_RECREATE_MISSING: "true"
+  # optional; default is blueprints/ beside config.yaml (/data/blueprints)
+  NURSERY_BLUEPRINTS: /data/blueprints
+```
+
+Enabled is opt-in and must be set before the prune you want protection from:
+nursery can only capture a container while Docker still has it. With it enabled,
+nursery snapshots each routed container at startup and on every reaper pass, and
+saves the snapshot under `NURSERY_BLUEPRINTS`. When a wake finds that the
+container no longer exists, nursery recreates it with the same image,
+environment, mounts, port bindings, labels, restart policy, and network
+attachments, then starts it and waits for readiness as usual.
+
+This is recovery, not deployment:
+
+- The last capture is all nursery knows. If the Compose service changed after
+  that capture, the recreated container uses the old snapshot.
+- Recreate does not pull images or create networks. `docker system prune -a`
+  can remove the image, and network pruning can remove an app-only network; in
+  either case, redeploy with `docker compose up -d`.
+- Named and bind mounts are preserved. Anonymous volumes declared by the image
+  are recreated empty, and `docker system prune --volumes` deletes them
+  outright; use named volumes for data that must survive.
+- Blueprints include the container's environment, which can contain secrets.
+  They are written `0600` in a `0700` directory and should be protected like the
+  route file.
+- If the container had `--rm` / `AutoRemove`, the snapshot clears it; otherwise
+  nursery could never keep a stopped container around.
+- Only containers referenced by routes are captured and recreated. Dependencies
+  in a multi-container stack keep their normal restart policies.
+- A route is a promise that its container should exist. Removing a service on
+  purpose means deleting (or disabling) its route; otherwise the next request
+  recreates it from the saved blueprint.
+
+For most hosts the safer prune remains targeted:
+
+```sh
+docker image prune          # dangling images
+docker builder prune        # build cache
+```
+
+`docker container prune` only touches stopped containers, which recreation can
+recover. `docker system prune` also removes unused networks and build cache;
+`-a` removes tagged images too, so a later recreate may fail until the app is
+redeployed and pulled again.
+
+A label filter can also protect sleeping containers if the services are created
+with a label:
+
+```yaml
+services:
+  app:
+    labels:
+      nursery.managed: "true"
+```
+
+```sh
+docker container prune --filter "label!=nursery.managed=true"
+```
+
 ## Data path
 
 Requests arrive on `NURSERY_ADDR` with the public host in the `Host` header. The
@@ -227,13 +305,18 @@ becoming a general-purpose proxy into the host or the LAN.
   automatically; see [Multi-container stacks](#multi-container-stacks).
 - **Waking:** a start is shared by every concurrent request for that container.
   Readiness prefers the image's healthcheck; containers without one fall back
-  to a TCP connection to `container:port`.
-- **Reaping:** once a minute nursery syncs with Docker and stops any managed
-  container whose effective idle timeout has passed. Active requests and a
-  30-second minimum uptime are always respected. If several hosts point at one
-  container with different timeouts, the longest timeout wins. Disabled routes
-  are still reaped, so turning a route off does not leave its container running
-  forever.
+  to a TCP connection to `container:port`. If the container has been removed and
+  [recreation](#surviving-docker-prune) is enabled, nursery restores it from its
+  last saved blueprint before starting it.
+- **Reaping:** once a minute nursery syncs with Docker, refreshes blueprints,
+  and stops any managed container whose effective idle timeout has passed.
+  Active requests and a 30-second minimum uptime are always respected. If
+  several hosts point at one container with different timeouts, the longest
+  timeout wins. Disabled routes are still reaped, so turning a route off does
+  not leave its container running forever.
+- **Missing containers:** a container Docker no longer lists is shown as
+  `missing`, not `stopped`, because there is nothing to start. The route's error
+  explains whether a blueprint exists and what to do next.
 - **Deleting a route** removes it from the proxy but does not stop its
   container, and the reaper no longer knows about a container that has no
   remaining route. Use the admin page's stop button to stop it right away. If
@@ -250,6 +333,8 @@ The admin listener serves one embedded page with:
 - add, edit, move, and delete route forms (writes go straight to the YAML file);
 - an **Add route** button on every discovered container that prefills the form
   with the container name and its single exposed port;
+- a **blueprint** chip on routes that have a saved snapshot, plus a notice when
+  missing-container recreation is enabled;
 - a raw YAML editor that reads and writes the configuration file directly,
   preserving comments;
 - manual start and stop buttons for discovered containers.
@@ -276,19 +361,29 @@ that the running process has not reloaded yet.
 | `NURSERY_CONFIG` | `config.yaml` | Route YAML path (`/data/config.yaml` in the image) |
 | `DOCKER_HOST` | client default | Docker endpoint, read directly by the Docker SDK (the compose file points it at the socket proxy) |
 | `NURSERY_ALLOW_EXTERNAL_TARGETS` | `false` | Permit explicit `target` overrides outside Docker DNS |
+| `NURSERY_RECREATE_MISSING` | `false` | Recreate containers removed by Docker from saved blueprints |
+| `NURSERY_BLUEPRINTS` | `blueprints` beside `NURSERY_CONFIG` | Directory for saved container blueprints |
 
 The bundled compose file also reads `NURSERY_IMAGE` (defaults to the GHCR image)
 and `NURSERY_DOCKER_HOST` (required; the socket proxy endpoint).
 
 ## Security
 
-Two things are intentionally blunt right now:
+A few things are intentionally blunt right now:
 
 - **The Docker socket is root-equivalent.** Anyone who can use it can control
-  the host. Run a socket proxy that only exposes the container
-  list/inspect/start/stop endpoints; nursery itself never needs the socket. The
-  compose file includes an example proxy service, commented out for hosts that
-  already run one.
+  the host. Run a socket proxy that only exposes the container endpoints nursery
+  needs; nursery itself never needs the socket. The base requirement is
+  `CONTAINERS` + `POST` (list, inspect, start, stop). Recreating removed
+  containers additionally needs `NETWORKS` + `POST` so a new container can be
+  attached to its networks, and it reuses `containers/create`. Tecnativa's proxy
+  grants the whole `CONTAINERS` section once those flags are on, which is wider
+  than start/stop; use a stricter proxy if that is not acceptable. The compose
+  file includes an example proxy service, commented out for hosts that already
+  run one.
+- **Blueprints can contain secrets.** A snapshot includes the container's
+  environment, so the blueprint directory and files are created `0700` / `0600`.
+  Treat that directory like the route file.
 - **The admin UI has no authentication** and the binary binds it to `0.0.0.0`
   by default. The bundled compose file publishes it on `127.0.0.1` only,
   because the raw YAML editor and container controls are equivalent to host

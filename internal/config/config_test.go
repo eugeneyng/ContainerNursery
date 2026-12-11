@@ -14,6 +14,8 @@ func clearEnv(t *testing.T) {
 		EnvAdminAddr,
 		EnvConfigPath,
 		EnvAllowExternal,
+		EnvRecreate,
+		EnvBlueprints,
 	} {
 		t.Setenv(name, "")
 	}
@@ -38,6 +40,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.AllowExternalTargets {
 		t.Error("AllowExternalTargets = true, want false")
 	}
+	if cfg.RecreateMissing {
+		t.Error("RecreateMissing = true, want false")
+	}
+	if cfg.BlueprintPath != "blueprints" {
+		t.Errorf("BlueprintPath = %q, want %q next to the default config", cfg.BlueprintPath, "blueprints")
+	}
 }
 
 func TestLoadOverrides(t *testing.T) {
@@ -46,6 +54,8 @@ func TestLoadOverrides(t *testing.T) {
 	t.Setenv(EnvAdminAddr, "127.0.0.1:9001")
 	t.Setenv(EnvConfigPath, "/data/routes.yaml")
 	t.Setenv(EnvAllowExternal, "true")
+	t.Setenv(EnvRecreate, "true")
+	t.Setenv(EnvBlueprints, "/data/snapshots")
 
 	cfg, err := Load()
 	if err != nil {
@@ -63,6 +73,12 @@ func TestLoadOverrides(t *testing.T) {
 	if !cfg.AllowExternalTargets {
 		t.Error("AllowExternalTargets = false, want true")
 	}
+	if !cfg.RecreateMissing {
+		t.Error("RecreateMissing = false, want true")
+	}
+	if cfg.BlueprintPath != "/data/snapshots" {
+		t.Errorf("BlueprintPath = %q", cfg.BlueprintPath)
+	}
 }
 
 func TestLoadRejectsBadBoolean(t *testing.T) {
@@ -75,6 +91,44 @@ func TestLoadRejectsBadBoolean(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), EnvAllowExternal) {
 		t.Errorf("error %q does not mention %s", err, EnvAllowExternal)
+	}
+}
+
+func TestLoadDerivesBlueprintPathFromConfig(t *testing.T) {
+	clearEnv(t)
+	t.Setenv(EnvConfigPath, "/data/routes.yaml")
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.BlueprintPath != "/data/blueprints" {
+		t.Errorf("BlueprintPath = %q, want /data/blueprints", cfg.BlueprintPath)
+	}
+}
+
+func TestLoadRejectsBadRecreateBoolean(t *testing.T) {
+	clearEnv(t)
+	t.Setenv(EnvRecreate, "yes")
+
+	_, err := Load()
+	if err == nil {
+		t.Fatal("Load() error = nil, want an error")
+	}
+	if !strings.Contains(err.Error(), EnvRecreate) {
+		t.Errorf("error %q does not mention %s", err, EnvRecreate)
+	}
+}
+
+func TestValidateRequiresBlueprintPathWhenRecreating(t *testing.T) {
+	cfg := Config{
+		DataAddr:        ":8080",
+		AdminAddr:       "127.0.0.1:8081",
+		ConfigPath:      "config.yaml",
+		RecreateMissing: true,
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Error("Validate() error = nil with recreation enabled and no path, want an error")
 	}
 }
 

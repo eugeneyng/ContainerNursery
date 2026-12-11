@@ -158,6 +158,7 @@ type routeView struct {
 	Active       int    `json:"active"`
 	LastUsed     string `json:"last_used,omitempty"`
 	LastError    string `json:"last_error,omitempty"`
+	Blueprint    bool   `json:"blueprint,omitempty"`
 }
 
 // containerView is the admin page's view of a discovered Docker container.
@@ -184,6 +185,8 @@ type stateResponse struct {
 	Containers           []containerView `json:"containers"`
 	DockerError          string          `json:"docker_error,omitempty"`
 	AllowExternalTargets bool            `json:"allow_external_targets"`
+	RecreateMissing      bool            `json:"recreate_missing"`
+	BlueprintDir         string          `json:"blueprint_dir,omitempty"`
 }
 
 // handleState refreshes Docker state and returns the whole page model.
@@ -219,6 +222,8 @@ func (a *Admin) buildState(containers []dockerclient.Container, listErr error) s
 		},
 		Routes:               make([]routeView, 0, len(snapshot.Routes)),
 		AllowExternalTargets: a.opts.AllowExternalTargets,
+		RecreateMissing:      a.manager.RecreateEnabled(),
+		BlueprintDir:         a.manager.BlueprintDir(),
 	}
 
 	hostsByContainer := make(map[string][]string)
@@ -251,6 +256,7 @@ func (a *Admin) buildState(containers []dockerclient.Container, listErr error) s
 			view.Active = status.Active
 			view.LastUsed = formatTime(status.LastUsed)
 			view.LastError = status.LastError
+			view.Blueprint = a.manager.HasBlueprint(route.Container)
 		}
 		resp.Routes = append(resp.Routes, view)
 	}

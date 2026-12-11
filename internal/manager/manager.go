@@ -5,7 +5,9 @@
 // running with two active requests", "Y has been idle for 20 minutes"). Docker
 // remains the authority on whether a container exists; the manager keeps a
 // small state machine per container so requests can coordinate instead of all
-// stampeding Docker with simultaneous starts.
+// stampeding Docker with simultaneous starts. With recreation enabled, a start
+// that discovers the container is gone first restores it from a saved
+// blueprint.
 package manager
 
 import (
@@ -19,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"nursery/internal/blueprint"
 	"nursery/internal/dockerclient"
 )
 
@@ -36,6 +39,7 @@ const (
 	StateStarting State = "starting"
 	StateRunning  State = "running"
 	StateStopping State = "stopping"
+	StateMissing  State = "missing"
 )
 
 // Default timing values. Zero fields in Options select these.
@@ -75,6 +79,15 @@ type Options struct {
 
 	// Now is injectable so tests can move the clock without sleeping.
 	Now func() time.Time
+
+	// RecreateMissing enables the last-resort path: when a wake discovers the
+	// container no longer exists, it is recreated from Blueprints before the
+	// start is retried. It requires Blueprints.
+	RecreateMissing bool
+
+	// Blueprints persists container snapshots used by RecreateMissing. Nil
+	// disables both snapshot storage and recreation.
+	Blueprints *blueprint.Store
 }
 
 // Manager coordinates starts, stops, and reference counts per container.
@@ -86,6 +99,9 @@ type Manager struct {
 	minUptime    time.Duration
 	pollInterval time.Duration
 	now          func() time.Time
+
+	recreateMissing bool
+	blueprints      *blueprint.Store
 
 	// probe checks whether an address accepts TCP connections. It is a field
 	// so tests can avoid opening real sockets.
@@ -144,17 +160,22 @@ func New(client dockerclient.Client, opts Options) (*Manager, error) {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	if opts.RecreateMissing && opts.Blueprints == nil {
+		return nil, errors.New("recreate missing containers requires a blueprint store")
+	}
 
 	return &Manager{
-		client:       client,
-		startTimeout: opts.StartTimeout,
-		stopTimeout:  opts.StopTimeout,
-		minUptime:    opts.MinUptime,
-		pollInterval: opts.PollInterval,
-		now:          opts.Now,
-		probe:        tcpProbe,
-		backends:     make(map[string]*backend),
-		waking:       make(map[string]struct{}),
+		client:          client,
+		startTimeout:    opts.StartTimeout,
+		stopTimeout:     opts.StopTimeout,
+		minUptime:       opts.MinUptime,
+		pollInterval:    opts.PollInterval,
+		now:             opts.Now,
+		probe:           tcpProbe,
+		backends:        make(map[string]*backend),
+		waking:          make(map[string]struct{}),
+		recreateMissing: opts.RecreateMissing,
+		blueprints:      opts.Blueprints,
 	}, nil
 }
 
@@ -355,9 +376,10 @@ func (m *Manager) runStart(b *backend, t *transition, target Target) {
 	b.mu.Lock()
 	if err != nil {
 		// "Not found" means the route points at a container that no longer
-		// exists; keep that distinct from a failed boot.
+		// exists; keep that distinct from a failed boot. The next request may
+		// still recreate it if a blueprint is available.
 		if errors.Is(err, dockerclient.ErrNotFound) {
-			b.state = StateUnknown
+			b.state = StateMissing
 		} else {
 			b.state = StateStopped
 		}
@@ -400,7 +422,7 @@ func (m *Manager) startAndWait(target Target) error {
 	ctx, cancel := context.WithTimeout(context.Background(), m.startTimeout)
 	defer cancel()
 
-	if err := m.client.Start(ctx, target.Container); err != nil {
+	if err := m.startOrRecreate(ctx, target.Container); err != nil {
 		return fmt.Errorf("wake %s: %w", target.Container, err)
 	}
 	if err := m.waitReady(ctx, target); err != nil {
@@ -412,6 +434,152 @@ func (m *Manager) startAndWait(target Target) error {
 		return fmt.Errorf("wake %s: %w", target.Container, err)
 	}
 	return nil
+}
+
+// startOrRecreate starts a container, recreating it first when Docker reports
+// that it no longer exists and the operator opted in.
+//
+// Recreation is deliberately limited to a saved blueprint. A name that was
+// never captured (a typo, or a container pruned before nursery saw it) produces
+// an explanation instead of an infinite retry loop.
+func (m *Manager) startOrRecreate(ctx context.Context, name string) error {
+	err := m.client.Start(ctx, name)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, dockerclient.ErrNotFound) {
+		return err
+	}
+	if !m.recreateMissing || m.blueprints == nil {
+		return err
+	}
+
+	saved, ok, err := m.blueprints.Get(name)
+	if err != nil {
+		return fmt.Errorf("%w: read saved blueprint: %v", dockerclient.ErrNotFound, err)
+	}
+	if !ok {
+		return fmt.Errorf("%w: no blueprint was saved; redeploy the container (for example, docker compose up -d)", dockerclient.ErrNotFound)
+	}
+
+	if err := m.client.Recreate(ctx, name, saved); err != nil {
+		if errors.Is(err, dockerclient.ErrConflict) {
+			// Something else created the name between the failed start and the
+			// recreate. Try that container once rather than failing the wake.
+			if startErr := m.client.Start(ctx, name); startErr == nil {
+				return nil
+			}
+			return fmt.Errorf("recreate from blueprint: %w", err)
+		}
+		return fmt.Errorf("%w: recreate from blueprint: %v", dockerclient.ErrNotFound, err)
+	}
+
+	log.Printf("manager: recreated missing container %q from blueprint", name)
+	if err := m.client.Start(ctx, name); err != nil {
+		return fmt.Errorf("start recreated container: %w", err)
+	}
+	return nil
+}
+
+// RecordBlueprints snapshots every named container and saves it for a future
+// recreate. Missing containers are skipped so their last good blueprint is not
+// deleted just because Docker has already pruned them. Failures are collected
+// rather than aborting the pass: one unreadable container must not stop the
+// others from being protected.
+func (m *Manager) RecordBlueprints(ctx context.Context, names []string) error {
+	if m.blueprints == nil {
+		return nil
+	}
+
+	unique := make(map[string]struct{}, len(names))
+	ordered := make([]string, 0, len(names))
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		if _, exists := unique[name]; exists {
+			continue
+		}
+		unique[name] = struct{}{}
+		ordered = append(ordered, name)
+	}
+	sort.Strings(ordered)
+
+	var errs []error
+	for _, name := range ordered {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+		if err := m.snapshotOne(ctx, name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// snapshotOne captures and stores one container. A container that has already
+// vanished is marked missing and returns no error, so a refresh can never delete
+// the last good blueprint.
+func (m *Manager) snapshotOne(ctx context.Context, name string) error {
+	if m.blueprints == nil {
+		return nil
+	}
+	snapshot, err := m.client.Snapshot(ctx, name)
+	switch {
+	case errors.Is(err, dockerclient.ErrNotFound):
+		m.noteMissing(name)
+		return nil
+	case err != nil:
+		return fmt.Errorf("snapshot %s: %w", name, err)
+	}
+	if len(snapshot) == 0 {
+		return fmt.Errorf("snapshot %s: empty blueprint", name)
+	}
+	if err := m.blueprints.Put(name, snapshot); err != nil {
+		return fmt.Errorf("save blueprint %s: %w", name, err)
+	}
+	return nil
+}
+
+// noteMissing records that a container referenced by a route no longer exists.
+// An in-flight start or stop owns the state and is left alone.
+func (m *Manager) noteMissing(name string) {
+	b := m.backend(name)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state == StateStarting || b.state == StateStopping {
+		return
+	}
+	if b.state != StateMissing {
+		b.state = StateMissing
+		if b.lastErr == "" {
+			b.lastErr = "container no longer exists; it may have been removed by docker prune"
+		}
+	}
+}
+
+// HasBlueprint reports whether a saved blueprint exists for a container.
+func (m *Manager) HasBlueprint(name string) bool {
+	if m.blueprints == nil || name == "" {
+		return false
+	}
+	_, ok, err := m.blueprints.Get(name)
+	return err == nil && ok
+}
+
+// RecreateEnabled reports whether missing containers are recreated from
+// blueprints. The admin page uses it to explain the current behavior.
+func (m *Manager) RecreateEnabled() bool {
+	return m.recreateMissing && m.blueprints != nil
+}
+
+// BlueprintDir returns where blueprints are stored, or an empty string when
+// recreation is disabled.
+func (m *Manager) BlueprintDir() string {
+	if m.blueprints == nil {
+		return ""
+	}
+	return m.blueprints.Dir()
 }
 
 // waitReady polls until the container passes its healthcheck or accepts a TCP
@@ -487,6 +655,17 @@ func (m *Manager) stop(ctx context.Context, name string, force bool, guard func(
 		return false, errors.New("container name is empty")
 	}
 
+	// Refresh the blueprint while the container still exists. The reaper also
+	// captures every pass, but a manual stop can happen between passes and be
+	// followed immediately by a prune.
+	if m.blueprints != nil {
+		snapshotCtx, snapshotCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if err := m.snapshotOne(snapshotCtx, name); err != nil {
+			log.Printf("manager: refresh blueprint %s before stop: %v", name, err)
+		}
+		snapshotCancel()
+	}
+
 	b := m.backend(name)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -495,7 +674,7 @@ func (m *Manager) stop(ctx context.Context, name string, force bool, guard func(
 
 		b.mu.Lock()
 		switch b.state {
-		case StateStopped:
+		case StateStopped, StateMissing:
 			b.mu.Unlock()
 			return false, nil
 
@@ -680,8 +859,22 @@ func (m *Manager) SyncFrom(containers []dockerclient.Container) {
 				b.lastUsed = now
 				b.lastErr = ""
 			}
-		} else {
+		} else if exists {
+			if b.state == StateMissing {
+				// The operator redeployed or recreated it; the old "gone"
+				// message no longer applies.
+				b.lastErr = ""
+			}
 			b.state = StateStopped
+		} else {
+			// The name is known to nursery but Docker no longer lists it. That
+			// is different from "stopped": there is no container to start.
+			if b.state != StateMissing {
+				b.state = StateMissing
+				if b.lastErr == "" {
+					b.lastErr = "container no longer exists; it may have been removed by docker prune"
+				}
+			}
 		}
 		b.mu.Unlock()
 	}

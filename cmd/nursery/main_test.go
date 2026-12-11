@@ -68,6 +68,24 @@ func TestIdleTargetsIncludesDisabledButSkipsTargetOnly(t *testing.T) {
 	}
 }
 
+func TestManagedNamesDeduplicatesAndSkipsTargets(t *testing.T) {
+	file := store.File{
+		Version: store.Version,
+		Routes: []store.Route{
+			{Host: "b.example.com", Container: "app", Port: 3000},
+			{Host: "a.example.com", Container: "app", Port: 3001},
+			{Host: "off.example.com", Container: "off", Port: 3000, Enabled: store.Bool(false)},
+			{Host: "external.example.com", Target: "10.0.0.5", Port: 80},
+			{Host: "c.example.com", Container: "db", Port: 5432},
+		},
+	}
+	got := managedNames(file)
+	want := []string{"app", "db", "off"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("managedNames() = %v, want %v", got, want)
+	}
+}
+
 func TestReapOnceStopsIdleManagedContainers(t *testing.T) {
 	st, err := store.Open(t.TempDir() + "/config.yaml")
 	if err != nil {

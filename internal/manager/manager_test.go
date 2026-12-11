@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"nursery/internal/blueprint"
 	"nursery/internal/dockerclient"
 	"nursery/internal/dockerclient/fake"
 )
@@ -786,5 +788,202 @@ func TestNewAppliesDefaults(t *testing.T) {
 	}
 	if m.pollInterval != DefaultPollInterval {
 		t.Errorf("pollInterval = %s, want %s", m.pollInterval, DefaultPollInterval)
+	}
+}
+
+func TestNewRequiresBlueprintStoreForRecreate(t *testing.T) {
+	if _, err := New(fake.New(), Options{RecreateMissing: true}); err == nil {
+		t.Error("New() with recreate enabled and no blueprint store error = nil, want an error")
+	}
+}
+
+func newRecreatingManager(t *testing.T, f *fake.Fake, clk *clock) *Manager {
+	t.Helper()
+	store, err := blueprint.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("blueprint.Open() error = %v", err)
+	}
+	return newTestManager(t, f, Options{
+		Now:             clk.Now,
+		RecreateMissing: true,
+		Blueprints:      store,
+	})
+}
+
+func TestWakeRecreatesMissingContainerFromBlueprint(t *testing.T) {
+	f := fake.New(dockerclient.Container{Name: "app", Image: "app:latest", State: "exited"})
+	f.OnStart = healthyOnStart
+	clk := newClock()
+	m := newRecreatingManager(t, f, clk)
+
+	if err := m.RecordBlueprints(context.Background(), []string{"app"}); err != nil {
+		t.Fatalf("RecordBlueprints() error = %v", err)
+	}
+	if !m.HasBlueprint("app") {
+		t.Fatal("HasBlueprint(app) = false, want true")
+	}
+
+	f.Remove("app")
+	_ = m.Status("app") // make sure SyncFrom considers the name known
+	list, err := f.List(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.SyncFrom(list)
+	if got := m.Status("app").State; got != StateMissing {
+		t.Fatalf("State after prune = %s, want missing", got)
+	}
+
+	release, err := m.Acquire(context.Background(), Target{Container: "app", Port: 3000})
+	if err != nil {
+		t.Fatalf("Acquire() error = %v", err)
+	}
+	release()
+
+	if got := f.RecreateCount("app"); got != 1 {
+		t.Errorf("Recreate called %d times, want 1", got)
+	}
+	if got := f.StartCount("app"); got != 2 {
+		t.Errorf("Start called %d times, want 2 (failed original + recreated)", got)
+	}
+	if got := m.Status("app").State; got != StateRunning {
+		t.Errorf("State = %s, want running", got)
+	}
+}
+
+func TestWakeMissingWithoutRecreate(t *testing.T) {
+	f := fake.New(dockerclient.Container{Name: "app", State: "exited"})
+	m := newTestManager(t, f, Options{})
+
+	f.Remove("app")
+	release, err := m.Acquire(context.Background(), Target{Container: "app", Port: 3000})
+	if release != nil {
+		t.Error("Acquire() returned a release function for a failed wake")
+	}
+	if !errors.Is(err, dockerclient.ErrNotFound) {
+		t.Errorf("Acquire() error = %v, want ErrNotFound", err)
+	}
+	if got := m.Status("app").State; got != StateMissing {
+		t.Errorf("State = %s, want missing", got)
+	}
+	if got := f.RecreateCount("app"); got != 0 {
+		t.Errorf("Recreate called %d times with recreate disabled, want 0", got)
+	}
+}
+
+func TestWakeMissingWithoutBlueprintExplainsRecovery(t *testing.T) {
+	f := fake.New(dockerclient.Container{Name: "app", State: "exited"})
+	clk := newClock()
+	m := newRecreatingManager(t, f, clk)
+
+	f.Remove("app")
+	_, err := m.Acquire(context.Background(), Target{Container: "app", Port: 3000})
+	if err == nil {
+		t.Fatal("Acquire() error = nil, want an error")
+	}
+	if !strings.Contains(err.Error(), "no blueprint") {
+		t.Errorf("error = %q, want a no-blueprint explanation", err)
+	}
+	if !errors.Is(err, dockerclient.ErrNotFound) {
+		t.Errorf("error = %v, want ErrNotFound", err)
+	}
+	if got := f.RecreateCount("app"); got != 0 {
+		t.Errorf("Recreate called %d times without a blueprint, want 0", got)
+	}
+	if got := m.Status("app").State; got != StateMissing {
+		t.Errorf("State = %s, want missing", got)
+	}
+}
+
+func TestWakeRecreateFailureIsReportedAndLeavesMissing(t *testing.T) {
+	f := fake.New(dockerclient.Container{Name: "app", Image: "app:latest", State: "exited"})
+	clk := newClock()
+	m := newRecreatingManager(t, f, clk)
+
+	if err := m.RecordBlueprints(context.Background(), []string{"app"}); err != nil {
+		t.Fatalf("RecordBlueprints() error = %v", err)
+	}
+	f.Remove("app")
+	f.RecreateHook = func(context.Context, string, dockerclient.Blueprint) error {
+		return errors.New("network gone")
+	}
+
+	_, err := m.Acquire(context.Background(), Target{Container: "app", Port: 3000})
+	if err == nil {
+		t.Fatal("Acquire() error = nil, want an error")
+	}
+	if !strings.Contains(err.Error(), "network gone") {
+		t.Errorf("error = %q, want the recreate failure", err)
+	}
+	if got := f.RecreateCount("app"); got != 1 {
+		t.Errorf("Recreate called %d times, want 1", got)
+	}
+	if got := m.Status("app").State; got != StateMissing {
+		t.Errorf("State = %s, want missing", got)
+	}
+}
+
+func TestRecordBlueprintsKeepsTheLastBlueprintWhenContainerIsGone(t *testing.T) {
+	f := fake.New(dockerclient.Container{Name: "app", Image: "app:latest", State: "exited"})
+	clk := newClock()
+	m := newRecreatingManager(t, f, clk)
+
+	if err := m.RecordBlueprints(context.Background(), []string{"app"}); err != nil {
+		t.Fatalf("RecordBlueprints() error = %v", err)
+	}
+	saved, ok, err := m.blueprints.Get("app")
+	if err != nil || !ok {
+		t.Fatalf("blueprint missing after capture: %s, %t, %v", saved, ok, err)
+	}
+
+	f.Remove("app")
+	if err := m.RecordBlueprints(context.Background(), []string{"app"}); err != nil {
+		t.Fatalf("RecordBlueprints() after removal error = %v", err)
+	}
+	if got := f.SnapshotCount("app"); got != 2 {
+		t.Errorf("Snapshot called %d times, want 2", got)
+	}
+	if !m.HasBlueprint("app") {
+		t.Error("a failed refresh deleted the last good blueprint")
+	}
+	if got := m.Status("app").State; got != StateMissing {
+		t.Errorf("State after a failed refresh = %s, want missing", got)
+	}
+}
+
+func TestRecordBlueprintsDeduplicatesNames(t *testing.T) {
+	f := fake.New(dockerclient.Container{Name: "app", State: "exited"})
+	clk := newClock()
+	m := newRecreatingManager(t, f, clk)
+
+	if err := m.RecordBlueprints(context.Background(), []string{"app", "app", "", "app"}); err != nil {
+		t.Fatalf("RecordBlueprints() error = %v", err)
+	}
+	if got := f.SnapshotCount("app"); got != 1 {
+		t.Errorf("Snapshot called %d times, want 1", got)
+	}
+}
+
+func TestStopRefreshesBlueprintAndToleratesMissingContainer(t *testing.T) {
+	f := fake.New(dockerclient.Container{Name: "app", State: "running", Running: true})
+	clk := newClock()
+	m := newRecreatingManager(t, f, clk)
+
+	if err := m.Stop(context.Background(), "app", false); err != nil {
+		t.Fatalf("Stop() error = %v", err)
+	}
+	if got := f.SnapshotCount("app"); got != 1 {
+		t.Errorf("Snapshot called %d times before stop, want 1", got)
+	}
+	if !m.HasBlueprint("app") {
+		t.Error("Stop() did not save a blueprint")
+	}
+
+	f.Remove("app")
+	if err := m.Stop(context.Background(), "app", false); err != nil {
+		t.Fatalf("Stop() on a missing container error = %v", err)
+	}
+	if got := m.Status("app").State; got != StateMissing {
+		t.Errorf("State = %s, want missing", got)
 	}
 }

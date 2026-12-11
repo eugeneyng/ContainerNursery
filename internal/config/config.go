@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 )
 
@@ -35,19 +36,24 @@ const (
 	EnvAdminAddr     = "NURSERY_ADMIN_ADDR"
 	EnvConfigPath    = "NURSERY_CONFIG"
 	EnvAllowExternal = "NURSERY_ALLOW_EXTERNAL_TARGETS"
+	EnvRecreate      = "NURSERY_RECREATE_MISSING"
+	EnvBlueprints    = "NURSERY_BLUEPRINTS"
 )
 
 // Config is the set of operational knobs that do not belong in the route file.
 //
 // DataAddr is where proxied traffic arrives (normally from the front proxy),
 // AdminAddr is the separate admin UI, and ConfigPath points at the YAML route
-// file. The Docker endpoint is read directly by the Docker client from its
-// standard environment variables, so it does not appear here.
+// file. BlueprintPath is the directory used when RecreateMissing is enabled.
+// The Docker endpoint is read directly by the Docker client from its standard
+// environment variables, so it does not appear here.
 type Config struct {
 	DataAddr             string
 	AdminAddr            string
 	ConfigPath           string
+	BlueprintPath        string
 	AllowExternalTargets bool
+	RecreateMissing      bool
 }
 
 // Load reads configuration from the environment, applies defaults, and
@@ -55,21 +61,27 @@ type Config struct {
 // listen address discovered at startup is much easier to diagnose than one
 // discovered when the first request arrives.
 func Load() (Config, error) {
+	configPath := envOrDefault(EnvConfigPath, DefaultConfigPath)
 	cfg := Config{
-		DataAddr:   envOrDefault(EnvDataAddr, DefaultDataAddr),
-		AdminAddr:  envOrDefault(EnvAdminAddr, DefaultAdminAddr),
-		ConfigPath: envOrDefault(EnvConfigPath, DefaultConfigPath),
+		DataAddr:      envOrDefault(EnvDataAddr, DefaultDataAddr),
+		AdminAddr:     envOrDefault(EnvAdminAddr, DefaultAdminAddr),
+		ConfigPath:    configPath,
+		BlueprintPath: envOrDefault(EnvBlueprints, filepath.Join(filepath.Dir(configPath), "blueprints")),
 	}
 
 	// ParseBool is strict on purpose: a typo like "yes" or "1 " should fail
-	// loudly rather than silently leaving external targets disabled.
-	if raw, ok := os.LookupEnv(EnvAllowExternal); ok && raw != "" {
-		allowed, err := strconv.ParseBool(raw)
-		if err != nil {
-			return Config{}, fmt.Errorf("%s: %q is not a boolean: %w", EnvAllowExternal, raw, err)
-		}
-		cfg.AllowExternalTargets = allowed
+	// loudly rather than silently leaving a feature disabled.
+	allowExternal, err := envBool(EnvAllowExternal)
+	if err != nil {
+		return Config{}, err
 	}
+	cfg.AllowExternalTargets = allowExternal
+
+	recreate, err := envBool(EnvRecreate)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.RecreateMissing = recreate
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -94,7 +106,24 @@ func (c Config) Validate() error {
 	if c.ConfigPath == "" {
 		return fmt.Errorf("%s must not be empty", EnvConfigPath)
 	}
+	if c.BlueprintPath == "" && c.RecreateMissing {
+		return fmt.Errorf("%s must not be empty when %s is enabled", EnvBlueprints, EnvRecreate)
+	}
 	return nil
+}
+
+// envBool parses an optional boolean variable. An unset or empty variable means
+// false; malformed values fail instead of being silently treated as false.
+func envBool(name string) (bool, error) {
+	raw, ok := os.LookupEnv(name)
+	if !ok || raw == "" {
+		return false, nil
+	}
+	value, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%s: %q is not a boolean: %w", name, raw, err)
+	}
+	return value, nil
 }
 
 // validateAddr uses net.SplitHostPort rather than a regular expression so the

@@ -16,11 +16,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
 
 	"nursery/internal/admin"
+	"nursery/internal/blueprint"
 	"nursery/internal/config"
 	"nursery/internal/dockerclient"
 	"nursery/internal/manager"
@@ -93,11 +95,20 @@ func run() error {
 	// through the admin page (or by editing the YAML file) rather than being
 	// guessed from whichever containers happen to exist at first start.
 	defaults := st.Defaults()
+	var blueprints *blueprint.Store
+	if cfg.RecreateMissing {
+		blueprints, err = blueprint.Open(cfg.BlueprintPath)
+		if err != nil {
+			return fmt.Errorf("open blueprint store: %w", err)
+		}
+	}
 	mgr, err := manager.New(docker, manager.Options{
-		StartTimeout: time.Duration(defaults.StartTimeout),
-		StopTimeout:  manager.DefaultStopTimeout,
-		MinUptime:    manager.DefaultMinUptime,
-		PollInterval: manager.DefaultPollInterval,
+		StartTimeout:    time.Duration(defaults.StartTimeout),
+		StopTimeout:     manager.DefaultStopTimeout,
+		MinUptime:       manager.DefaultMinUptime,
+		PollInterval:    manager.DefaultPollInterval,
+		RecreateMissing: cfg.RecreateMissing,
+		Blueprints:      blueprints,
 	})
 	if err != nil {
 		return fmt.Errorf("create container manager: %w", err)
@@ -111,6 +122,12 @@ func run() error {
 	syncCancel()
 	if err != nil {
 		log.Printf("nursery: initial docker sync: %v", err)
+	} else {
+		captureCtx, captureCancel := context.WithTimeout(context.Background(), startupTimeout)
+		if err := mgr.RecordBlueprints(captureCtx, managedNames(st.Snapshot())); err != nil {
+			log.Printf("nursery: initial blueprint capture: %v", err)
+		}
+		captureCancel()
 	}
 
 	dataHandler, err := proxy.New(st, mgr, proxy.Options{
@@ -154,6 +171,9 @@ func run() error {
 	}
 	if cfg.AllowExternalTargets {
 		log.Printf("nursery: warning: external route targets are enabled")
+	}
+	if cfg.RecreateMissing {
+		log.Printf("nursery: missing-container recreation is enabled (blueprints in %s)", cfg.BlueprintPath)
 	}
 
 	// One context controls the reaper and both listeners: a signal cancels it,
@@ -288,6 +308,12 @@ func reapOnce(ctx context.Context, st *store.Store, mgr *manager.Manager) {
 		return
 	}
 
+	// Refresh blueprints before stopping anything. A stopped container is still
+	// inspectable, so capturing here covers both the running and idle states.
+	if err := mgr.RecordBlueprints(ctx, managedNames(st.Snapshot())); err != nil {
+		log.Printf("nursery: reaper blueprints: %v", err)
+	}
+
 	targets := idleTargets(st.Snapshot())
 	stopped, err := mgr.StopIdle(ctx, targets)
 	if len(stopped) > 0 {
@@ -296,6 +322,26 @@ func reapOnce(ctx context.Context, st *store.Store, mgr *manager.Manager) {
 	if err != nil {
 		log.Printf("nursery: reaper: %v", err)
 	}
+}
+
+// managedNames returns the unique container names referenced by routes. It is
+// what the blueprint recorder snapshots: target-only routes have no lifecycle
+// and unrelated containers are deliberately left alone.
+func managedNames(file store.File) []string {
+	seen := make(map[string]struct{}, len(file.Routes))
+	names := make([]string, 0, len(file.Routes))
+	for _, route := range file.Routes {
+		if route.Container == "" {
+			continue
+		}
+		if _, exists := seen[route.Container]; exists {
+			continue
+		}
+		seen[route.Container] = struct{}{}
+		names = append(names, route.Container)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // idleTargets converts the route file into the container/timeout pairs the

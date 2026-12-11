@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"nursery/internal/blueprint"
 	"nursery/internal/dockerclient"
 	"nursery/internal/dockerclient/fake"
 	"nursery/internal/manager"
@@ -172,6 +173,82 @@ func TestStateMergesRoutesAndContainers(t *testing.T) {
 	}
 	if hosts := got.Containers[0].Hosts; len(hosts) != 1 || hosts[0] != "app.example.com" {
 		t.Errorf("container hosts = %v, want [app.example.com]", hosts)
+	}
+}
+
+func TestStateReportsRecreateAndBlueprintAvailability(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fc := fake.New(dockerclient.Container{
+		Name: "app", Image: "app:latest", State: "running", Running: true, Health: dockerclient.HealthHealthy,
+	})
+	blueprints, err := blueprint.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := manager.New(fc, manager.Options{
+		StartTimeout:    2 * time.Second,
+		PollInterval:    time.Millisecond,
+		RecreateMissing: true,
+		Blueprints:      blueprints,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(st, mgr, fc, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(a.Handler())
+	t.Cleanup(srv.Close)
+	env := &testEnv{admin: a, server: srv, store: st, docker: fc, manager: mgr}
+
+	env.mustRoute(t, store.Route{Host: "app.example.com", Container: "app", Port: 3000})
+	if err := mgr.RecordBlueprints(context.Background(), []string{"app"}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, body := env.do(t, http.MethodGet, "/api/state", nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", res.StatusCode, body)
+	}
+	var got stateResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.RecreateMissing {
+		t.Error("recreate_missing = false, want true")
+	}
+	if got.BlueprintDir != blueprints.Dir() {
+		t.Errorf("blueprint_dir = %q, want %q", got.BlueprintDir, blueprints.Dir())
+	}
+	if len(got.Routes) != 1 || !got.Routes[0].Blueprint {
+		t.Errorf("route blueprint = false, want true: %+v", got.Routes)
+	}
+
+	// A pruned container keeps its blueprint and is reported as missing.
+	fc.Remove("app")
+	res, body = env.do(t, http.MethodGet, "/api/state", nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status after prune = %d, body = %s", res.StatusCode, body)
+	}
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Routes) != 1 {
+		t.Fatalf("routes after prune = %d, want 1", len(got.Routes))
+	}
+	if got.Routes[0].State != string(manager.StateMissing) {
+		t.Errorf("route state after prune = %q, want missing", got.Routes[0].State)
+	}
+	if !got.Routes[0].Blueprint {
+		t.Error("blueprint disappeared after the container was removed")
+	}
+	if got.Routes[0].LastError == "" {
+		t.Error("missing route has no explanatory last_error")
 	}
 }
 

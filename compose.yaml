@@ -8,6 +8,10 @@ services:
       # Required: point this at your Docker socket proxy on the nursery network.
       # Set it in .env, e.g. NURSERY_DOCKER_HOST=tcp://socket-proxy:2375
       DOCKER_HOST: "${NURSERY_DOCKER_HOST:?set NURSERY_DOCKER_HOST to your socket proxy}"
+      # Optional: recreate containers removed by docker prune from saved
+      # blueprints. Requires the NETWORKS proxy section (see below).
+      # NURSERY_RECREATE_MISSING: "true"
+      # NURSERY_BLUEPRINTS: /data/blueprints
     networks:
       - nursery
     ports:
@@ -25,10 +29,9 @@ services:
   #   image: tecnativa/docker-socket-proxy:lts
   #   container_name: docker-socket-proxy
   #   environment:
-  #     CONTAINERS: "1"    # list and inspect
-  #     POST: "1"          # method gate; the ALLOW_* flags below limit it
-  #     ALLOW_START: "1"   # POST /containers/{id}/start
-  #     ALLOW_STOP: "1"    # POST /containers/{id}/stop
+  #     CONTAINERS: "1"    # list, inspect, create, remove, start, stop
+  #     NETWORKS: "1"      # attach recreated containers to their networks
+  #     POST: "1"          # allow non-GET requests
   #   volumes:
   #     - /var/run/docker.sock:/var/run/docker.sock:ro
   #   networks:
